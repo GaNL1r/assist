@@ -17,7 +17,9 @@ from assistant.store import Store
 from assistant.watcher import Watcher
 from xuexitong_mcp import cli, storage
 from xuexitong_mcp.activities import read_activities
-from xuexitong_mcp.client import AuthResult, ChaoxingClient, parse_school_fid
+from xuexitong_mcp.client import (
+    URL_BASE, URL_COURSELIST, AuthResult, ChaoxingClient, parse_school_fid,
+)
 from xuexitong_mcp.tasks import (
     fetch_board,
     issue,
@@ -333,7 +335,7 @@ class TaskTests(TemporaryHome):
         self.assertEqual(parse_school_fid('var siteFid=12; var fid="34a"; ?fid=56'), "")
         client = ChaoxingClient()
         client._base_html = '<script>var fid="123";</script>'
-        response = Mock()
+        response = Mock(status_code=200, url=URL_COURSELIST, headers={})
         response.text = ('<a href="stucoursemiddle?courseid=10&clazzid=1&cpi=11">'
                          '<span class="course-name" title="网络"></span></a>')
         client.get = Mock(return_value=response)
@@ -341,6 +343,75 @@ class TaskTests(TemporaryHome):
         self.assertEqual(problems, [])
         self.assertEqual([c["name"] for c in courses], ["网络"])
         self.assertEqual(client.get.call_args.kwargs["params"]["courseFid"], "123")
+
+    def test_course_query_prefers_numeric_cookie_on_campus(self):
+        for fid, space_fid, expected in (("300", "400", "300"), ("bad#id", "400", "400")):
+            with self.subTest(fid=fid, space_fid=space_fid):
+                client = ChaoxingClient()
+                client.session.cookies.set("fid", "999", domain=".shu.edu.cn")
+                client.session.cookies.set("fid", fid, domain=".chaoxing.com")
+                client.session.cookies.set("spaceFid", space_fid, domain=".chaoxing.com")
+                client._base_html = 'var fid="123";'
+                client.session.get = Mock(side_effect=self.campus_course_response)
+                courses, problems = read_courses(client)
+                self.assertEqual(problems, [])
+                self.assertEqual([row["name"] for row in courses], ["示例课程"])
+                self.assertEqual(client.session.get.call_args.args, (URL_COURSELIST,))
+                self.assertEqual(client.session.get.call_args.kwargs["params"]["courseFid"], expected)
+                self.assertFalse(client.session.get.call_args.kwargs["allow_redirects"])
+
+    @staticmethod
+    def campus_course_response(url, *, allow_redirects, **kwargs):
+        """模拟校内主页转站，超星课程接口仍认当前会话。"""
+        if url == URL_BASE:
+            if allow_redirects:
+                return Mock(status_code=200, url="https://passport2.shu.edu.cn/login", headers={},
+                            text="学校定制页")
+            return Mock(status_code=302, url=url, headers={"Location": "http://imooc.shu.edu.cn"}, text="")
+        assert url == URL_COURSELIST
+        return Mock(status_code=200, url=url, headers={}, text=(
+            '<a href="stucoursemiddle?courseid=10&clazzid=1&cpi=11">'
+            '<span class="course-name" title="示例课程"></span></a>'))
+
+    def test_campus_session_probe_reuses_course_list_without_login(self):
+        client = ChaoxingClient()
+        client.session.cookies.set("fid", "123", domain=".chaoxing.com")
+        client.session.get = Mock(side_effect=self.campus_course_response)
+        with patch.object(client, "login") as login:
+            self.assertTrue(client.ensure_login(force=True).ok)
+            self.assertEqual(len(client.fetch_courses()), 1)
+            self.assertEqual(read_courses(client)[1], [])
+        login.assert_not_called()
+        client.session.get.assert_called_once_with(
+            URL_COURSELIST, params=client._course_list_params("123"),
+            allow_redirects=False, timeout=client.timeout)
+
+    def test_probe_rejects_campus_redirect_and_non_course_responses(self):
+        client = ChaoxingClient()
+        client.session.get = Mock(side_effect=self.campus_course_response)
+        self.assertFalse(client.probe_session())
+        client.session.get.assert_called_once_with(URL_BASE, params=None,
+                                                   allow_redirects=False, timeout=client.timeout)
+        client.session.cookies.set("fid", "123", domain=".chaoxing.com")
+        for status, url, text in ((200, "https://passport2.shu.edu.cn/login?demo=1", "学校定制页"),
+                                  (403, URL_COURSELIST, "暂无课程"),
+                                  (200, URL_COURSELIST, "服务暂不可用")):
+            with self.subTest(status=status, url=url):
+                client.session.get = Mock(return_value=Mock(status_code=status, url=url, text=text, headers={}))
+                with patch.object(client, "login", return_value=AuthResult(False, "示例")) as login:
+                    self.assertFalse(client.ensure_login(force=True).ok)
+                    login.assert_called_once_with()
+        client.session.get = Mock(return_value=Mock(status_code=200, url=URL_COURSELIST,
+                                                     headers={}, text="暂无课程"))
+        self.assertTrue(client.probe_session())
+
+    def test_login_redirect_matches_school_passport_location_and_landing(self):
+        client = ChaoxingClient()
+        target = "https://passport2.shu.edu.cn/login?demo=1"
+        self.assertTrue(client._is_login_redirect(Mock(url=URL_BASE, headers={"Location": target}, text="")))
+        self.assertTrue(client._is_login_redirect(Mock(url=target, headers={}, text="学校定制页")))
+        self.assertFalse(client._is_login_redirect(Mock(url=URL_BASE,
+                                                        headers={"Location": "http://imooc.shu.edu.cn"}, text="")))
 
     def test_term_classes_override_same_name_and_keep_unidentified_lessons(self):
         old = dict(A, courseid="20", clazzid="3")

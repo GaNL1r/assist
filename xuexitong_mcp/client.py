@@ -21,7 +21,7 @@ import requests
 
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
@@ -497,15 +497,48 @@ class ChaoxingClient:
             self._login_checked_at = time.time()
         return AuthResult(ok, msg)
 
+    def _cookie_fid(self) -> str:
+        """优先使用超星会话中纯数字的 fid，再尝试 spaceFid。"""
+        for name in ("fid", "spaceFid"):
+            for cookie in self.session.cookies:
+                domain = cookie.domain.lstrip(".").lower()
+                if domain and domain != "chaoxing.com" and not domain.endswith(".chaoxing.com"):
+                    continue
+                if cookie.name == name and re.fullmatch(r"[0-9]+", cookie.value or ""):
+                    return cookie.value
+        return ""
+
+    @staticmethod
+    def _course_list_params(fid: str) -> dict:
+        """登录探测和课程查询使用同一组参数。"""
+        return {"courseType": 1, "courseFid": fid, "courseTeacherid": 0, "courseOrderBy": 0}
+
+    def probe_session(self) -> bool:
+        """原样验证当前会话，不自动重登，也不跟随可能指向学校站点的跳转。"""
+        self._login_checked_at = 0.0
+        self._base_html = None
+        fid = self._cookie_fid()
+        url = URL_COURSELIST if fid else URL_BASE
+        response = self.session.get(url, params=self._course_list_params(fid) if fid else None,
+                                    allow_redirects=False, timeout=self.timeout)
+        if response.status_code != 200 or self._is_login_redirect(response):
+            return False
+        if fid:
+            # 200 的错误页不算登录成功，课程列表和明确的空列表都可以作证。
+            if not any(marker in response.text for marker in ("stucoursemiddle?", "暂无课程")):
+                return False
+            self._cache_course_list(response.text)
+        else:
+            self._base_html = response.text
+        self._login_checked_at = time.time()
+        return True
+
     def ensure_login(self, force: bool = False) -> AuthResult:
         """cookie 有效则直接用；否则用已配置凭据登录。force=True 跳过探测缓存。"""
         if not force and time.time() - self._login_checked_at < LOGIN_STATE_TTL:
             return AuthResult(True, "cookie 有效")
         try:
-            r = self.session.get(URL_BASE, timeout=self.timeout)
-            if 200 <= r.status_code < 300 and not self._is_login_redirect(r):
-                self._login_checked_at = time.time()
-                self._base_html = r.text   # fetch_courses 要用 fid，别二次请求同页
+            if self.probe_session():
                 return AuthResult(True, "cookie 有效")
         except Exception:
             pass
@@ -525,6 +558,14 @@ class ChaoxingClient:
     def _is_login_redirect(self, resp: requests.Response) -> bool:
         # allow_redirects=False 的响应（如下载拿 302）body 可能为空，得看 Location
         location = resp.headers.get("Location", "")
+        for url in (resp.url, location):
+            try:
+                target = urlsplit(urljoin(resp.url, url))
+                if ((target.hostname or "").startswith("passport2.")
+                        and target.path.rstrip("/") == "/login"):
+                    return True
+            except ValueError:
+                continue
         return any(marker in resp.url or marker in location
                    or marker in resp.text for marker in LOGIN_MARKERS)
 
@@ -556,24 +597,34 @@ class ChaoxingClient:
         if (not refresh and self._courses_cache and not self.course_list_partial
                 and now - self._courses_cache_at < COURSES_CACHE_TTL):
             return self._courses_cache
-        # 复用登录探测拉过的 /base 页取 fid——同一条命令别对同一 URL 请求两次
-        base = getattr(self, "_base_html", None) or self.get(URL_BASE).text
-        fid = parse_school_fid(base)
+        fid = self._cookie_fid()
         if not fid:
-            raise RuntimeError(
-                "无法从 /base 页面解析 fid（登录态可能已失效或页面改版）")
-        r = self.get(URL_COURSELIST, params={
-            "courseType": 1, "courseFid": fid,
-            "courseTeacherid": 0, "courseOrderBy": 0})
-        r.raise_for_status()
-        self._courses_cache = parse_courses(r.text)
+            # 兼容尚无学校 Cookie 的旧会话，复用登录探测拉过的主页。
+            base = self._base_html
+            if base is None:
+                page = self.get(URL_BASE, allow_redirects=False)
+                if page.status_code == 200 and not self._is_login_redirect(page):
+                    base = page.text
+            fid = self._cookie_fid() or parse_school_fid(base or "")
+        if not fid:
+            raise RuntimeError("未能从会话或学习通主页读取学校编号")
+        response = self.get(URL_COURSELIST, params=self._course_list_params(fid),
+                            allow_redirects=False)
+        response.raise_for_status()
+        if response.status_code != 200 or self._is_login_redirect(response):
+            raise RuntimeError("课程列表暂时无法读取")
+        return self._cache_course_list(response.text)
+
+    def _cache_course_list(self, page: str) -> list[dict]:
+        """解析课程列表并保留不完整标记，供巡检复用。"""
+        self._courses_cache = parse_courses(page)
         # 列表中有课程入口但无法识别选课标识时，保留能识别的部分。
-        entries = re.findall(r"stucoursemiddle\?[^\s\"'<>]+", r.text)
+        entries = re.findall(r"stucoursemiddle\?[^\s\"'<>]+", page)
         self.course_list_partial = any(not re.match(
             r"stucoursemiddle\?courseid=\d+&clazzid=\d+&cpi=\d+", link) for link in entries)
         if any(c["name"] == "?" for c in self._courses_cache):
             self.course_list_partial = True
-        self._courses_cache_at = now
+        self._courses_cache_at = time.time()
         return self._courses_cache
 
     def find_course(self, keyword: str) -> dict | None:

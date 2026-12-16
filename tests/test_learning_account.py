@@ -13,7 +13,7 @@ import requests
 from assistant.learning_account import LOGIN_GUIDE, LearningAccount, mask_phone
 from assistant.store import Store
 from xuexitong_mcp import storage
-from xuexitong_mcp.client import URL_BASE, URL_LOGIN, aes_decrypt
+from xuexitong_mcp.client import URL_BASE, URL_COURSELIST, URL_LOGIN, aes_decrypt
 
 PHONE = "13800001234"
 PASSWORD = "dummy-password"
@@ -49,6 +49,32 @@ class LearningAccountTests(unittest.TestCase):
 
         self.stack.enter_context(patch.object(requests.Session, "post", autospec=True, side_effect=post))
         return self.stack.enter_context(patch.object(requests.Session, "get", autospec=True, side_effect=get))
+
+    def test_sign_in_uses_campus_course_probe_and_persists_session(self):
+        def post(session, url, **kwargs):
+            self.assertEqual(url, URL_LOGIN)
+            session.cookies.set("_uid", COOKIE, domain=".chaoxing.com")
+            session.cookies.set("fid", "123", domain=".chaoxing.com")
+            return Mock(json=lambda: {"status": True})
+
+        def get(session, url, *, allow_redirects, **kwargs):
+            if url == URL_BASE:
+                return Mock(status_code=200 if allow_redirects else 302, text="学校定制页",
+                            url="https://passport2.shu.edu.cn/login" if allow_redirects else url,
+                            headers={} if allow_redirects else {"Location": "http://imooc.shu.edu.cn"})
+            self.assertEqual(url, URL_COURSELIST)
+            self.assertFalse(allow_redirects)
+            self.assertEqual(kwargs["params"]["courseFid"], "123")
+            return Mock(status_code=200, url=url, headers={}, text="暂无课程")
+
+        with patch.object(requests.Session, "post", autospec=True, side_effect=post) as login, \
+                patch.object(requests.Session, "get", autospec=True, side_effect=get) as probe:
+            self.assertTrue(self.account.sign_in(PHONE, PASSWORD, False)[0])
+        login.assert_called_once()
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[1], URL_COURSELIST)
+        self.assertEqual(storage.read_private(self.cookies), {"_uid": COOKIE, "fid": "123"})
+        self.assertTrue(self.account.state()["loggedIn"])
 
     def test_saved_login_uses_dpapi_and_can_renew_after_restart(self):
         probe = self.fake_login()

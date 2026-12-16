@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import requests
 
-from xuexitong_mcp.client import AuthResult, ChaoxingClient, URL_BASE
+from xuexitong_mcp.client import AuthResult, ChaoxingClient
 from xuexitong_mcp.storage import _atomic_write, read_private, write_private
 
 LOGIN_GUIDE = "请到「详情 → 设置 → 学习通账号」登录。"
@@ -147,11 +147,8 @@ class LearningAccount:
             result = candidate.login(phone, password)
             if not result.ok:
                 return False, result.msg
-            page = candidate.session.get(URL_BASE, timeout=candidate.timeout)
-            if (not 200 <= page.status_code < 300 or candidate._is_login_redirect(page)
-                    or not candidate.session.cookies):
+            if not candidate.session.cookies or not candidate.probe_session():
                 return False, "没能确认学习通登录，请稍后再试。"
-            candidate._base_html = page.text
             cookies = candidate.session.cookies
             old = self.client.session.cookies
             # 同账号重登可保留缓存。身份未知时清掉旧学习通数据，避免串号。
