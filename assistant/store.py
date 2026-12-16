@@ -24,7 +24,7 @@
 }
 """
 import threading
-from datetime import datetime
+from datetime import date, datetime
 
 from xuexitong_mcp.storage import read_private, write_private
 
@@ -173,6 +173,50 @@ class Store:
     def get_exams(self) -> list[dict]:
         with self._lock:
             return list((self._data.get("exams_cache") or {}).get("rows", []))
+
+    def set_shu_exams(self, term: tuple[str, str], rows: list[dict]) -> None:
+        """原子替换教务指定学期的考试缓存，学习通巡检有自己的缓存。"""
+        with self._lock:
+            terms = dict(self._data.get("shu_exams", {}))
+            terms["/".join(term)] = {"rows": [dict(row) for row in rows], "saved_at": _now_iso()}
+            write_private(self.path, {**self._data, "shu_exams": terms})
+            self._data["shu_exams"] = terms
+
+    def get_display_exams(self) -> list[dict]:
+        """合并两个考试来源，以课程或考试名和开考分钟去重。"""
+        import unicodedata
+
+        def name_key(name):
+            return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+        def exam_key(row):
+            start = str(row.get("start") or "").replace(" ", "T", 1)[:16]
+            return name_key(row.get("name", "")), start
+
+        with self._lock:
+            terms = sorted(self._data.get("shu_exams", {}).values(),
+                           key=lambda term: term["saved_at"], reverse=True)
+            learning = (self._data.get("exams_cache") or {}).get("rows", [])
+            output = {}
+            aliases = {}
+            for term in terms:
+                for row in term["rows"]:
+                    key = exam_key(row)
+                    output.setdefault(key, dict(row))
+                    title = name_key(row.get("examName", ""))
+                    if title and key[0] and key[0] in title:
+                        aliases.setdefault((title, key[1]), key)
+            for row in learning:
+                key = exam_key(row)
+                match = output.get(key) or output.get(aliases.get(key))
+                if match is None:
+                    output[key] = dict(row, source="学习通")
+                elif match["source"] != "学习通":
+                    for field in ("score", "answer", "mode"):
+                        if row.get(field) and not match.get(field):
+                            match[field] = row[field]
+                    match["source"] = "教务 · 学习通"
+            return list(output.values())
 
     def set_progress(self, rows: list[dict], issues: list[dict] | None = None) -> None:
         """失败的课保留上次进度，错误状态留给待办栏。"""
@@ -336,6 +380,39 @@ class Store:
                 "lessons": sched.get("lessons", []),
                 "saved_at": _now_iso(),
             }
+
+    def get_display_schedule(self, day: date | None = None) -> dict:
+        """仅在用户确认的学期内使用教务课表，其他日期沿用学习通。"""
+        today = (day or date.today()).isoformat()
+        with self._lock:
+            for sched in self._data.get("shu_schedules", {}).values():
+                if sched["first"] <= today <= sched["last"] and sched.get("lessons"):
+                    return sched
+            return self._data.get("schedule_cache") or {}
+
+    def shu_terms(self) -> list[dict]:
+        with self._lock:
+            return [{k: sched[k] for k in ("first", "last", "saved_at")}
+                    for _, sched in sorted(self._data.get("shu_schedules", {}).items())]
+
+    def update_shu_term(self, first: str, schedule: dict | None) -> None:
+        """同一首周可替换，None 清除。写盘成功后再切换内存，失败时两份缓存都不动。"""
+        from assistant.shu import ScheduleError
+
+        with self._lock:
+            terms = dict(self._data.get("shu_schedules", {}))
+            terms.pop(first, None)
+            if schedule is not None:
+                if schedule.get("first") != first or not schedule.get("lessons"):
+                    raise ScheduleError("课表无效，请重新导入。")
+                for other in terms.values():
+                    if first <= other["last"] and other["first"] <= schedule["last"]:
+                        raise ScheduleError("与已存学期重叠，请核对首周日期和学期周数。")
+                terms[first] = dict(schedule, saved_at=_now_iso())
+            write_private(self.path, {**self._data, "shu_schedules": terms})
+            self._data["shu_schedules"] = terms
+
+    # ---------- DDL 持久缓存（巡检线程写，小窗作业页读） ----------
 
     def set_deadlines(self, items: list[dict], issues: list[dict] | None = None) -> None:
         """只有读取成功的课程才能清掉旧待办。旧版缓存缺少班级标识时按课程名回退。"""

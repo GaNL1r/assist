@@ -838,6 +838,8 @@ Window {
                             }
                         }
 
+                        ShuSchedule { width: parent.width }
+
                         // 分组标题在卡外上方（与上一卡间隔 = 列隙 8 + 标题行高）
                         Item {
                             width: parent.width; height: 32

@@ -9,6 +9,12 @@ from datetime import date, datetime
 from xuexitong_mcp.widget import fmt_countdown, lesson_rows, pick_current_next
 
 
+def _display_schedule(store, day: date) -> dict:
+    if hasattr(store, "get_display_schedule"):
+        return store.get_display_schedule(day)
+    return store.get_schedule() if hasattr(store, "get_schedule") else {}
+
+
 def build_snapshot(client, store, now: datetime | None = None,
                    refresh: bool = False) -> dict:
     """一次取数 → UI snapshot。网络失败时降级为课表缺席的快照。"""
@@ -22,22 +28,17 @@ def build_snapshot(client, store, now: datetime | None = None,
 
     # 课表：refresh=False 只读缓存（进程内→落盘），秒回不碰网络；
     # 网络刷新由巡检线程负责，拉到后回写落盘缓存（watcher.scan_once）
-    sched = None
-    if not refresh:
-        # 只读落盘缓存，绝不碰网络（首帧必须秒回；网络刷新在巡检线程）
-        cached = store.get_schedule() if hasattr(store, "get_schedule") else {}
-        sched = cached if cached.get("lessons") else None
-    else:
+    fetched = None
+    if refresh:
         try:
-            sched = client.fetch_schedule_full(refresh=True)
+            fetched = client.fetch_schedule_full(refresh=True)
             if hasattr(store, "set_schedule"):
-                store.set_schedule(sched)
+                store.set_schedule(fetched)
         except Exception:
-            cached = store.get_schedule() if hasattr(store, "get_schedule") else {}
-            sched = cached or None
-    if not sched:
-        sched = store.get_schedule() if hasattr(store, "get_schedule") else {}
-    snap["has_schedule"] = bool(sched.get("lessons"))
+            fetched = None
+    sched = _display_schedule(store, now.date())
+    if fetched and sched.get("source") != "shu":
+        sched = fetched
     snap["has_schedule"] = bool(sched.get("lessons"))
     try:
         cur = sched.get("curriculum", {})
@@ -139,7 +140,7 @@ def task_view(store, now: datetime | None = None) -> dict:
     now = now or datetime.now()
     ignored = set(store.hw_ignores())
     hw = [r for r in store.get_deadlines() if not store.hw_is_ignored(r, ignored)]
-    board = task_board(hw, store.get_exams(), store.get_progress(), store.task_issues(),
+    board = task_board(hw, store.get_display_exams(), store.get_progress(), store.task_issues(),
                        now, links=True, activities=store.get_activities())
     for row in board["items"]:
         row["deadline_iso"] = row["time"]
@@ -203,7 +204,9 @@ def exams_view(rows: list[dict], now: datetime | None = None,
             "status": r.get("status", ""), "answer": r.get("answer", ""),
             # 分数列 "---" 表示没成绩；数字才透传给 UI 显示
             "scoreNum": score if _re.match(r"^\d+(\.\d+)?$", score) else "",
-            "mode": r.get("mode", ""),
+            "mode": r.get("mode", ""), "source": r.get("source", "学习通"),
+            "room": r.get("room", ""), "campus": r.get("campus", ""),
+            "seat": r.get("seat", ""), "examName": r.get("examName", ""),
             "state": state, "days": days, "daysLabel": label,
         })
 
@@ -390,7 +393,7 @@ def week_grid(store, offset: int = 0, now: datetime | None = None) -> dict:
     满铺淡彩无描边）；currentNode=今天正在上的节次（时间轨胶囊高亮用）。
     """
     now = now or datetime.now()
-    sched = store.get_schedule()
+    sched = _display_schedule(store, now.date())
     cur = sched.get("curriculum", {})
     lessons = sched.get("lessons", [])
     base = {"week": 1, "maxWeek": 0, "curWeek": 0, "rangeLabel": "",
@@ -455,7 +458,8 @@ def week_grid(store, offset: int = 0, now: datetime | None = None) -> dict:
 
     # 节次轨恒铺到晚上（≈21:50）——没晚课的周也把晚上的行留出来，
     # 网格高度整学期稳定，不随周的课量伸缩/滚动。课多过 11 节照实扩。
-    node_count = max(max_node, min(len(times), 11), 1)
+    rail = len(times) if sched.get("source") == "shu" else min(len(times), 11)
+    node_count = max(max_node, rail, 1)
     base["nodeLabels"] = [str(n) for n in range(1, node_count + 1)]
     base["nodeTimes"] = [
         times[n - 1][0].strftime("%H:%M") if n <= len(times) else ""

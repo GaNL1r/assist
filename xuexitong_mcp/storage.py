@@ -84,7 +84,7 @@ def write_private(path: str | Path, value: dict, *, verify: bool = False) -> Non
         payload = json.dumps(
             {"protected": True, "format": _FORMAT, "data": base64.b64encode(cipher).decode("ascii")}
         ).encode()
-    elif path.name in {"config.json", "session_cookies.json"} or value.get("smtp_pass"):
+    elif path.name in {"config.json", "session_cookies.json", "shu_session.json"} or value.get("smtp_pass"):
         raise StorageError("当前平台不支持 Windows DPAPI，请使用环境变量，登录态仅在内存中保留。")
     else:
         payload = plain
@@ -114,6 +114,8 @@ def read_private(path: str | Path) -> dict:
         raise StorageError(
             f"无法读取 {path.name}，请检查文件是否完好并使用原 Windows 用户。原文件已保留。"
         ) from None
+    if path.name == "shu_session.json":
+        raise StorageError("教务会话必须使用 Windows DPAPI 密文。请清除会话后重新登录。")
     # 只迁移能识别的旧账号配置，避免误写工作目录里同名的其他程序配置。
     if path.name == "config.json" and not {"phone", "password"} <= data.keys():
         raise StorageError("config.json 缺少账号字段，请检查 XXT_HOME。原文件已保留。")

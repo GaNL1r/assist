@@ -71,9 +71,9 @@ Item {
                 model: DBridge.exams
                 delegate: Rectangle {
                     id: exCard
-                    width: col.width; height: 58
+                    width: col.width; height: 76
                     radius: Ui.Theme.radiusLg
-                    color: "#FFFFFF"
+                    color: Ui.Theme.card
                     readonly property bool isLive: modelData.state !== "done"
                     opacity: modelData.state === "done" ? 0.55 : 1
                     // 左缘色条：进行中红 / 未考按天数黄蓝 / 已结束灰
@@ -92,6 +92,7 @@ Item {
                         width: parent.width - 14 - pill.width - 26
                         Text {
                             width: parent.width
+                            textFormat: Text.PlainText
                             text: modelData.name
                             color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsBody
                             font.weight: modelData.state === "ongoing" ? Font.DemiBold : Font.Medium
@@ -103,8 +104,8 @@ Item {
                             // 进行中的考试最有用的信息是几点结束
                             text: modelData.state === "ongoing"
                                   ? "至 " + modelData.endLabel + " 结束"
-                                  : modelData.startLabel + " 开考 · "
-                                    + modelData.durationMin + " 分钟"
+                                  : modelData.startLabel + " 开考"
+                                    + (modelData.durationMin ? " · " + modelData.durationMin + " 分钟" : "")
                                     + (modelData.mode && modelData.mode !== "未设置终端"
                                        ? " · " + modelData.mode : "")
                             color: modelData.state === "ongoing" ? Ui.Theme.danger
@@ -112,6 +113,15 @@ Item {
                             font.pixelSize: Ui.Theme.fsCap
                             font.family: Ui.Theme.fontFamily
                             elide: Text.ElideRight
+                        }
+                        Text {
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            text: [modelData.source, modelData.examName, modelData.campus,
+                                   modelData.room, modelData.seat ? "座位 " + modelData.seat : ""]
+                                  .filter(function (part) { return part }).join(" · ")
+                            color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsCap
+                            font.family: Ui.Theme.fontFamily; elide: Text.ElideRight
                         }
                     }
                     Rectangle {

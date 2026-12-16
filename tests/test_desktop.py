@@ -415,6 +415,115 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertTrue(self.item("mode-desktop", details).property("chosen"))
         self.assertEqual(load_settings()["display_mode"], "desktop")
 
+    def test_shu_settings_has_atrust_guide_and_offline_import(self):
+        from PySide6.QtTest import QTest
+
+        from assistant.ui import detail
+
+        with patch.object(detail, "read_private", return_value={"shu_allow_expired_webvpn": True}):
+            self.assertNotIn("shu_allow_expired_webvpn", detail.load_settings())
+        details = self.app.detail_win
+        was_visible = details.isVisible()
+        self.app.show_detail("设置")
+        QTest.qWait(240)
+        scroll = self.item("settings-scroll", details)
+        original_y = scroll.property("contentY")
+        try:
+            scroll.setProperty("contentY", self.item("shu-card", details).y() - 8)
+            self.app.qapp.processEvents()
+            self.assertIn("校外先连接学校 aTrust VPN", self.item("shu-network-guide", details).property("text"))
+            self.assertTrue(self.item("shu-atrust", details).isVisible())
+            self.assertTrue(self.item("shu-file", details).isVisible())
+            with self.assertRaises(AssertionError):
+                self.item("shu-webvpn-compatibility", details)
+        finally:
+            scroll.setProperty("contentY", original_y)
+            if not was_visible:
+                details.hide()
+            self.app.qapp.processEvents()
+
+    def test_shu_import_preview_refresh_and_remove(self):
+        from PySide6.QtTest import QSignalSpy, QTest
+
+        app = self.app
+        details = app.detail_win
+        source = app.store.get_schedule()
+        deadlines = app.store.get_deadlines()
+        today = datetime.now().date()
+        monday = (today - timedelta(days=today.weekday())).isoformat()
+        rows = [{"kcmc": "教务课表示例", "weekday_num": day, "period_simple": "2", "weeks": "1-16周"}
+                for day in range(1, 8)]
+        raw = json.dumps({"success": True, "courses": rows}).encode()
+        self.click("desktop-settings")
+        # 详情窗有 200 ms 入场缩放，等坐标稳定后再把卡片滚进可视区。
+        QTest.qWait(240)
+        scroll = self.item("settings-scroll", details)
+        scroll.setProperty("contentY", self.item("shu-card", details).y() - 8)
+        QTest.qWait(40)
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                file = Path(folder) / "demo.json"
+                file.write_bytes(raw)
+                with patch("assistant.ui.shu.QFileDialog.getOpenFileName", return_value=(str(file), "")):
+                    self.click("shu-file", details)
+                for _ in range(100):
+                    if not app.shu.state["busy"]:
+                        break
+                    QTest.qWait(10)
+            QTest.qWait(50)  # 预览取代导入按钮，等待 Column 更新位置。
+            self.assertEqual(app.shu.state["count"], 1)
+            self.assertFalse(app.store.shu_terms())
+            self.assertEqual(self.item("shu-weeks", details).property("text"), "16")
+            self.click("shu-confirm", details)
+            for _ in range(100):
+                if not app.shu.state["busy"]:
+                    break
+                QTest.qWait(10)
+            QTest.qWait(50)
+            self.assertTrue(self.item("shu-error", details).isVisible())
+            self.assertFalse(app.store.shu_terms())
+            self.item("shu-monday", details).setProperty("text", monday)
+            app._week_offset = 3
+            self.click("shu-confirm", details)
+            for _ in range(100):
+                if not app.shu.state["busy"]:
+                    break
+                QTest.qWait(10)
+            QTest.qWait(50)
+            self.assertIn("教务", self.item("shu-source", details).property("text"))
+            self.assertEqual(app._week_offset, 0)
+            self.assertEqual(app._latest_snapshot["rows"][0]["name"], "教务课表示例")
+            self.assertEqual(app.worker._today_rows()[0]["name"], "教务课表示例")
+            self.assertEqual(app.bridge.grid["blocks"][0]["name"], "教务课表示例")
+            self.assertEqual(app.store.get_schedule(), source)
+            self.assertEqual(app.store.get_deadlines(), deadlines)
+            from assistant.shu import ScheduleError
+            with patch.object(app.shu.client, "sync", side_effect=ScheduleError("教务暂时不可用")) as read:
+                self.click("shu-sync", details)
+                for _ in range(100):
+                    if not app.shu.state["busy"]:
+                        break
+                    QTest.qWait(10)
+                read.assert_called_once_with("", "", exams_only=False)
+                self.assertTrue(app.shu.state["error"])
+                self.assertTrue(app.shu.state["active"])
+            QTest.qWait(50)
+            self.click("shu-remove-" + monday, details)
+            self.click("shu-remove-" + monday, details)
+            for _ in range(100):
+                if not app.shu.state["busy"]:
+                    break
+                QTest.qWait(10)
+            self.assertFalse(app.store.shu_terms())
+            self.assertIn("学习通", self.item("shu-source", details).property("text"))
+            self.assertEqual(app.store.get_display_schedule(), source)
+        finally:
+            scroll.setProperty("contentY", 0.0)
+            app.shu.cancel()
+            app.shu.remove(monday)
+            details.requestClose()
+            self.assertTrue(QSignalSpy(details.visibleChanged).wait(2000))
+
     def test_scroll_survives_minute_update(self):
         tasks = self.item("desktop-list")
         board = task_view(self.app.store, NOW)

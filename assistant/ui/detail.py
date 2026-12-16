@@ -22,6 +22,7 @@ DEFAULTS = {"theme": "light", "scan_interval_min": 30, "display_mode": "floating
 def load_settings() -> dict:
     d = dict(DEFAULTS)
     d.update(read_private(SETTINGS_FILE))
+    d.pop("shu_allow_expired_webvpn", None)  # 忽略旧版的网关证书设置。
     return d
 
 

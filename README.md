@@ -19,6 +19,28 @@ python -m venv .venv
 
 下文中的 `xxt` 指虚拟环境中的 `.\.venv\Scripts\xxt.exe`。只用命令行和 MCP 时，可仅安装 `pip install -e .`。未安装命令时也可以用 `python -m xuexitong_mcp.cli`。
 
+## 上海大学教务 · 课表与考试
+
+在 **详情 → 设置 → 上海大学教务** 点 **同步课表和考试** 或 **只同步考试**。校外先连接学校 [aTrust VPN](https://atrust.shu.edu.cn/)，校内网可直连。学年、学期代码都留空时，课表和考试各用对应教务页面的默认学期。手动填写时，两项都用指定学期，常见学期代码为 `3 / 12 / 16`。同步由用户发起，学习通巡检不会触发教务请求。
+
+1. 优先复用已有教务会话。过期时按学校 OAuth2 流程用统一认证会话静默续期。
+2. 学校要求登录时，填写学号或工号和统一认证密码。若学校提供两步验证，选企业微信或短信发码，再提交收到的验证码。发码只在手动点击时进行，同一次运行最多每 60 秒发一次。
+3. 勾选 **在这台电脑上加密保留登录会话** 可用 Windows 当前用户 DPAPI 保存学校 Cookie（包括服务端签发的 `SHU_OAUTH2`、`JSESSIONID` ） 到 `shu_session.json`。密码和验证码仅用于本次认证。点 **清除会话** 两次会删除本地登录态，课表与考试缓存仍可看。
+4. 课表预览需按本科生院校历填写第一教学周的周一（`YYYY-MM-DD`）和学期周数再保存。相同首周会更新原课表，日期重叠的学期需先核对。考试同步后直接用于详情窗考试、今日横幅与待办，教务和学习通分开缓存，展示时按名称和开考时间合并。
+
+**离线导入**支持不超过 2 MB 的 UTF-8 JSON（`courses` 或 `kbList` 数组）及 CSV。将 [CSV 模板](docs/shu-schedule.example.csv) 复制到仓库外，按每个上课时段一行填写课程名称、星期、节次、周次，教室和教师可选。用 `第1-2节` 避免表格软件自动转为日期，含英文逗号的周次用双引号包裹。课表按用户确认的教学周生效，学期外使用学习通课表。临时调课和节假日补课仍需核对。个人导入文件和导出的日历文件是明文。
+
+命令行从仓库目录运行，与桌面共用 `XXT_HOME`。写入缓存前请退出同一数据目录下的桌面助手，以免两个进程分别持有旧缓存。
+
+```powershell
+.\.venv\Scripts\python.exe -m assistant.shu_cli sync --exams-only --remember
+.\.venv\Scripts\python.exe -m assistant.shu_cli sync --first 2026-09-14 --weeks 16
+.\.venv\Scripts\python.exe -m assistant.shu_cli sync --year 2026 --term 12 --exams-only --no-login
+.\.venv\Scripts\python.exe -m assistant.shu_cli clear
+```
+
+仅使用 `sync` 时预览课程时段数并更新考试，通过 `--first` 与 `--weeks` 确认保存课表。日期与学期代码是填写示例，请按教务页面和校历选择。Assist 只连接教务和统一认证，始终使用标准 HTTPS 证书校验。旧版加密保存的统一认证会话仍可复用。协议与同步细节见[教务直连接入说明](docs/shu-webvpn.md)。
+
 ## 待办汇总和读取失败提示
 
 - 桌面待办和 `xxt tasks` 默认按本学期课表里的课程和班级编号匹配，缺少课程编号时才按课名匹配。汇总内容包括未交作业、进行中的课堂活动、未完成的课程任务包和章节任务点。考试来自学校考试列表，保留待开考和进行中且未交卷的考试。

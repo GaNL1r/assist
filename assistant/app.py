@@ -49,6 +49,7 @@ from assistant.ui.bridge import Bridge  # noqa: E402
 from assistant.ui.desktop import create_desktop, fit_desktop, refresh_shade  # noqa: E402
 from assistant.ui.detail import load_settings, save_settings  # noqa: E402
 from assistant.ui.detail_bridge import DetailBridge  # noqa: E402
+from assistant.ui.shu import ShuBridge  # noqa: E402
 from xuexitong_mcp.client import ChaoxingClient  # noqa: E402
 
 log = logging.getLogger("app")
@@ -282,7 +283,7 @@ class ScanWorker(QObject):
     def _today_rows(self) -> list[dict]:
         try:
             today = datetime.now().date()
-            sched = self.store.get_schedule()
+            sched = self.store.get_display_schedule(today)
             from assistant.snapshot import (course_colors, set_course_colors,
                                             week_lessons, week_of)
             from xuexitong_mcp.widget import lesson_rows
@@ -321,6 +322,10 @@ class App:
             notice_read_cb=self._on_notice_read)
         self.engine = QQmlApplicationEngine()
         self.engine.addImportPath(str(QML_DIR))
+        self.shu = ShuBridge(self.store)
+        self.shu.scheduleChanged.connect(self._on_schedule_changed)
+        self.shu.examsChanged.connect(self._push_extras)
+        self.engine.rootContext().setContextProperty("Shu", self.shu)
         self.engine.rootContext().setContextProperty("Bridge", self.bridge)
         self.engine.rootContext().setContextProperty("DBridge",
                                                      self.detail_bridge)
@@ -376,6 +381,10 @@ class App:
 
     # ---------- 数据推送（UI 线程，纯缓存计算） ----------
 
+    def _on_schedule_changed(self) -> None:
+        self._week_offset = 0
+        self._push_all()
+
     def _push_all(self) -> None:
         try:
             self._on_snapshot(build_snapshot(self.client, self.store,
@@ -394,7 +403,7 @@ class App:
         try:
             if refresh_tasks:
                 self._refresh_ddl(force=False)
-            view = exams_view(self.store.get_exams())
+            view = exams_view(self.store.get_display_exams())
             text, sub, cnt, ongoing = exam_summary(view)
             pv = progress_view(self.store.get_progress(),
                                active_course_names(self.store) or None)
@@ -421,6 +430,7 @@ class App:
         if now.date() != getattr(self, "_tick_date", None):
             self._tick_date = now.date()
             self._week_offset = 0
+            self.shu.changed.emit()
         snap = build_snapshot(self.client, self.store, now, refresh=False)
         self._on_snapshot(snap)
         rows = snap.get("rows", [])
@@ -447,7 +457,7 @@ class App:
 
     def _on_week_requested(self, offset: int) -> None:
         # clamp 到学期范围（与 week_grid 内部钳制一致，点边不白点）
-        sched = self.store.get_schedule()
+        sched = self.store.get_display_schedule()
         from assistant.snapshot import week_of
         cur_wk = week_of(sched, datetime.now().date())
         maxw = int(sched.get("curriculum", {}).get("maxWeek") or 0)
@@ -476,7 +486,7 @@ class App:
 
     def _desktop_view(self, private: bool) -> dict:
         now = datetime.now()
-        tomorrow = self.store.get_schedule()
+        tomorrow = self.store.get_display_schedule(now.date() + timedelta(days=1))
         return desktop_view(self._latest_snapshot, self.detail_bridge.board,
                             tomorrow, now=now, private=private)
 
@@ -764,7 +774,7 @@ class App:
 
     def _on_export_ics(self) -> None:
         """课表缓存 → .ics（手机日历导入；复用协议层 build_ics）。"""
-        sched = self.store.get_schedule()
+        sched = self.store.get_display_schedule()
         lessons = sched.get("lessons") or []
         if not lessons:
             self.detail_bridge.settingsApplied.emit("课表还没同步，稍后再导")
