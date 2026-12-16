@@ -3,7 +3,7 @@
 
 装配关系：
   QApplication（单实例锁 QLocalServer）
-   ├─ MainWidget（迷你条/标准卡悬浮窗）
+   ├─ 常驻窗口（悬浮窗 / 按需加载的桌面组件）
    ├─ DetailWindow（动态/作业/设置）
    ├─ QSystemTrayIcon（菜单：立即巡检/详情/隐藏小窗/退出）
    ├─ ScanWorker（QThread 跑 Watcher + 提醒引擎 + 快照组装）
@@ -17,7 +17,7 @@ import sys
 import time
 import traceback
 from ctypes import wintypes
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # 自举包路径：开机自启/直接 pythonw app.py 时 sys.path[0] 是 assistant/
@@ -26,33 +26,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from assistant.paths import ROOT
 
-sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import (QAbstractNativeEventFilter, Qt, QMetaObject,  # noqa: E402
                             QThread, QTimer, QUrl, Signal, QObject)
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap  # noqa: E402
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QMenu,  # noqa: E402
                                QSystemTrayIcon)
 
 from assistant.notify import Notifier  # noqa: E402
+from assistant.desktop import desktop_view  # noqa: E402
 from assistant.reminders import ReminderEngine, in_class_now, in_dnd  # noqa: E402
 from assistant.snapshot import (active_course_names,  # noqa: E402
-                                build_snapshot, deadline_items,
-                                ddl_view, exam_summary, exams_view,
-                                notices_view, parse_exam_rows,
+                                build_snapshot, task_view,
+                                exam_summary, exams_view,
+                                notices_view,
                                 progress_view, week_grid)
 from assistant.store import Store  # noqa: E402
 from assistant.watcher import Watcher  # noqa: E402
 from assistant.ui.bridge import Bridge  # noqa: E402
+from assistant.ui.desktop import create_desktop, fit_desktop, refresh_shade  # noqa: E402
 from assistant.ui.detail import load_settings, save_settings  # noqa: E402
 from assistant.ui.detail_bridge import DetailBridge  # noqa: E402
 from xuexitong_mcp.client import ChaoxingClient  # noqa: E402
 
 log = logging.getLogger("app")
 LOCK_NAME = "xuexitong-assistant-singleton"
-QML_DIR = ROOT / "assistant" / "ui" / "qml"
+QML_DIR = Path(__file__).resolve().parent / "ui" / "qml"
 
 FULL_SCAN_HOURS = 20   # 每天最多 1 次全量基线重扫（距上次 >20h 才做）
 
@@ -131,7 +132,7 @@ class ScanWorker(QObject):
 
     trigger = Signal(bool)               # UI → worker：开始巡检（full）
     hw_request = Signal()                # UI → worker：取作业看板数据
-    hw_ready = Signal(list)              # worker → UI：作业看板数据
+    hw_ready = Signal()                  # worker → UI：待办缓存已更新
     extras_request = Signal(str)         # UI → worker：exams/notices/progress
     extras_ready = Signal(str, bool)     # worker → UI：kind, 是否成功
     snapshot_ready = Signal(dict, bool)      # snap, ddl_force
@@ -160,29 +161,14 @@ class ScanWorker(QObject):
 
     def _on_hw_request(self) -> None:
         try:
-            items = deadline_items(
-                self.client, horizon_days=30,
-                only_courses=active_course_names(self.store) or None)
+            self.watcher.refresh_tasks(stop_check=lambda: self.stopping)
+            self.store.save()
         except Exception:
-            items = None   # None=获取失败：详情窗显示错误态而不是"没有作业"
-        if items:
-            self._enrich_course_links(items)
-        self.hw_ready.emit(items)
-
-    def _enrich_course_links(self, items: list[dict]) -> None:
-        """给作业行补课程页 URL（作业自身无链接时的兜底直达）。
-        fetch_courses 有 5 分钟缓存，worker 线程里调安全。"""
-        try:
-            courses = {c["name"]: c for c in self.client.fetch_courses()}
-        except Exception:
-            return
-        for r in items:
-            c = courses.get(r.get("course", ""))
-            if c:
-                r["courseUrl"] = (
-                    "https://mooc1.chaoxing.com/visit/stucoursemiddle"
-                    f"?courseid={c['courseid']}&clazzid={c['clazzid']}"
-                    f"&cpi={c['cpi']}&ismooc2=1&v=2")
+            log.exception("待办刷新失败")
+            from xuexitong_mcp.tasks import issue
+            self.store.set_deadlines([], [issue("同步")])
+        finally:
+            self.hw_ready.emit()
 
     def _on_extras_request(self, kind: str) -> None:
         """详情窗手动刷新：worker 线程拉数写缓存，完成后回 UI 重推。
@@ -195,13 +181,16 @@ class ScanWorker(QObject):
         ok = True
         try:
             if kind == "exams" or kind == "exams_progress":
-                self.store.set_exams(parse_exam_rows(self.client.fetch_exams()))
+                self.watcher._scan_exams(manual=True)
+                ok = not any(e["source"] == "考试" for e in self.store.task_issues())
+                if kind == "exams_progress":
+                    ok = self.watcher.refresh_progress(lambda: self.stopping, force=True) and ok
             elif kind == "notices":
                 items = self.client.fetch_notices(limit=30)
                 self.store.set_notices(items if isinstance(items, list) else [])
             elif kind == "progress":
-                self.watcher.refresh_progress(
-                    stop_check=lambda: self.stopping)
+                ok = self.watcher.refresh_progress(stop_check=lambda: self.stopping, force=True)
+            self.store.save()
         except Exception:
             log.debug("extras 拉取失败 %s：%s", kind, traceback.format_exc())
             ok = False
@@ -218,6 +207,9 @@ class ScanWorker(QObject):
             self._scan(full)
         except Exception:
             log.error("巡检异常：%s", traceback.format_exc())
+            from xuexitong_mcp.tasks import issue
+            self.store.set_deadlines([], [issue("同步")])
+            self.hw_ready.emit()
         finally:
             self._busy = False
 
@@ -232,7 +224,7 @@ class ScanWorker(QObject):
         # 快照先行：只用缓存（落盘+进程内），秒出，绝不碰网络
         try:
             self.snapshot_ready.emit(build_snapshot(self.client, self.store,
-                                                    refresh=False))
+                                                    refresh=False), False)
         except Exception:
             log.debug("首帧快照失败：%s", traceback.format_exc())
 
@@ -259,24 +251,10 @@ class ScanWorker(QObject):
             from assistant.reminders import in_class_now, in_dnd
             still_silent = in_class_now(rows, now) or in_dnd(
                 now, self.settings.get("dnd", "23:00-07:30"))
-            dl_items = deadline_items(
-                self.client, horizon_days=30,
-                only_courses=active_course_names(self.store) or None)
-            # None=拉取失败保旧缓存；[] 是真空（本学期全交完），照实清
-            if dl_items is not None:
-                self._enrich_course_links(dl_items)
-                self.store.set_deadlines(dl_items)
+            dl_items = self.watcher.fresh_deadlines
             # 忽略要挡提醒引擎（"不再提醒"是承诺）：喂引擎前先滤掉
             ig = set(self.store.hw_ignores())
-            from assistant.store import Store
-
-            def _ignored(r: dict) -> bool:
-                c, t = r.get("course", ""), r.get("title", "")
-                u = r.get("url", "")
-                return (Store.hw_key(c, t, u) in ig
-                        or Store.hw_key(c, t) in ig)
-
-            dl = {"items": [r for r in (dl_items or []) if not _ignored(r)]}
+            dl = {"items": [row for row in (dl_items or []) if not self.store.hw_is_ignored(row, ig)]}
             # 提醒聚合一条发，别连弹 N 个横幅（Windows 同源通知有限流）
             remind_msgs = []
             for r in self.engine.check(dl, rows):
@@ -289,11 +267,9 @@ class ScanWorker(QObject):
                 self.toast_request.emit("截止提醒", "\n".join(remind_msgs[:4]),
                                         "作业")
             if not still_silent:
-                pending = self.store.pop_pending()
+                pending = [row for row in self.store.pop_pending() if not self.store.hw_is_ignored(row, ig)]
                 if pending:
-                    body = "\n".join(
-                        p.get("text", "") for p in pending[:4]
-                        if not _ignored(p))
+                    body = "\n".join(p.get("text", "") for p in pending[:4])
                     if body:
                         self.toast_request.emit("刚刚下课，补个提醒", body, "作业")
         except Exception:
@@ -305,12 +281,12 @@ class ScanWorker(QObject):
 
     def _today_rows(self) -> list[dict]:
         try:
-            sched = self.client.fetch_schedule_full(refresh=False)
+            today = datetime.now().date()
+            sched = self.store.get_schedule()
             from assistant.snapshot import (course_colors, set_course_colors,
                                             week_lessons, week_of)
             from xuexitong_mcp.widget import lesson_rows
             set_course_colors(course_colors(sched.get("lessons", [])))
-            today = datetime.now().date()
             wk = week_of(sched, today)
             return lesson_rows(week_lessons(sched, wk),
                                sched.get("curriculum", {}), wk, today)
@@ -334,7 +310,7 @@ class App:
         self.qapp.setQuitOnLastWindowClosed(False)
         self.qapp.setApplicationName("学习通小助手")
 
-        # 两个 QML 窗：悬浮小窗(Main) + 详情窗(DetailWindow)，同引擎同 Theme
+        # 悬浮窗和详情窗常驻，桌面组件首次切换时才创建，共用一个 QML 引擎。
         self.bridge = Bridge(get_position=self._load_pos,
                              save_pos=self._save_pos)
         self.detail_bridge = DetailBridge(
@@ -353,7 +329,11 @@ class App:
         self.engine.load(QUrl.fromLocalFile(str(QML_DIR / "DetailWindow.qml")))
         if len(self.engine.rootObjects()) < 2:
             raise RuntimeError("QML 加载失败（看上方 stderr 的 qml 警告）")
-        self.widget = self.engine.rootObjects()[0]
+        self.floating_win = self.engine.rootObjects()[0]
+        self.widget = self.floating_win
+        self.desktop_win = None
+        self._latest_snapshot = {}
+        self._desktop_data = None
         self.detail_win = self.engine.rootObjects()[1]
         self.bridge.actionTriggered.connect(self.on_widget_action)
         # 单窗口在场：详情窗可见性联动（隐藏→按原状态唤回小窗）
@@ -381,9 +361,18 @@ class App:
         self._week_offset = 0
         # 首帧数据（纯缓存）+ 60s 心跳：状态翻牌/预备铃/下课补弹
         self._push_all()
+        if self.settings.get("display_mode") == "desktop" and not kwargs.get("floating_only"):
+            try:
+                self.widget = self._get_widget("desktop")
+                self.display_action.setChecked(True)
+            except RuntimeError:
+                log.exception("桌面组件加载失败，已回退到悬浮窗")
+                self.settings["display_mode"] = "floating"
+                self.detail_bridge.set_settings(self.settings)
+                self.tray.showMessage("学习通小助手", "桌面组件加载失败，已回退到悬浮窗")
         self.classup_engine = ReminderEngine(self.store, self.settings)
-        self.tick_timer = QTimer(interval=60000, timeout=self._on_tick)
-        self.tick_timer.start()
+        self.tick_timer = QTimer(singleShot=True, timerType=Qt.PreciseTimer, timeout=self._on_tick)
+        self._schedule_tick()
 
     # ---------- 数据推送（UI 线程，纯缓存计算） ----------
 
@@ -400,9 +389,11 @@ class App:
         except Exception:
             log.debug("周网格失败：%s", traceback.format_exc())
 
-    def _push_extras(self) -> None:
+    def _push_extras(self, *, refresh_tasks=True) -> None:
         """考试/通知/任务点（纯缓存计算）→ 小窗摘要 + 详情窗列表。"""
         try:
+            if refresh_tasks:
+                self._refresh_ddl(force=False)
             view = exams_view(self.store.get_exams())
             text, sub, cnt, ongoing = exam_summary(view)
             pv = progress_view(self.store.get_progress(),
@@ -416,8 +407,15 @@ class App:
         except Exception:
             log.debug("extras 推送失败：%s", traceback.format_exc())
 
+    def _schedule_tick(self) -> None:
+        # 复用已有心跳，按整分对齐时钟，并在休眠唤醒后重新对齐。
+        self.tick_timer.start(60000 - int(time.time() * 1000) % 60000)
+
     def _on_tick(self) -> None:
         """每分钟：刷新课程状态（进行中→已结束翻牌）+ 预备铃 + 补弹。"""
+        self._schedule_tick()
+        if self.widget is self.desktop_win and self.widget.isVisible():
+            refresh_shade(self.widget)
         now = datetime.now()
         # 跨零点：周次进位，翻周浏览态重置回本周（别无声跳一周）
         if now.date() != getattr(self, "_tick_date", None):
@@ -435,13 +433,14 @@ class App:
                 wrote = True
         except Exception:
             log.debug("预备铃跳过：%s", traceback.format_exc())
-        # 下课补弹（免打扰时段继续静默）
-        if rows and not in_class_now(rows, now) \
-                and not in_dnd(now, self.settings.get("dnd", "23:00-07:30")):
+        # 出免打扰或下课后补弹，没有课表也会上报。
+        if not in_class_now(rows, now) and not in_dnd(now, self.settings.get("dnd", "23:00-07:30")):
             pending = self.store.pop_pending()
+            ignored = set(self.store.hw_ignores())
+            pending = [row for row in pending if not self.store.hw_is_ignored(row, ignored)]
             if pending:
                 body = "\n".join(p.get("text", "") for p in pending[:4])
-                self.notifier.toast_text("刚刚下课，补个提醒", body)
+                self.notifier.toast_text("补个截止提醒", body)
                 wrote = True
         if wrote:
             self.store.save()   # 两次扫描之间的写尽快落盘（崩溃不丢）
@@ -473,6 +472,87 @@ class App:
         except Exception:
             pass
 
+    # ---------- 桌面组件和悬浮窗切换 ----------
+
+    def _desktop_view(self, private: bool) -> dict:
+        now = datetime.now()
+        tomorrow = self.store.get_schedule()
+        return desktop_view(self._latest_snapshot, self.detail_bridge.board,
+                            tomorrow, now=now, private=private)
+
+    def _get_widget(self, mode: str):
+        if mode != "desktop":
+            return self.floating_win
+        if self.desktop_win is None:
+            layout = self.settings.get("desktop_layout") or {}
+            if not isinstance(layout, dict):
+                layout = {}
+            view = self._desktop_view(layout.get("private") is True)
+            self.desktop_win = create_desktop(self.engine, layout, view)
+            self._desktop_data = view
+            self.desktop_win.layoutEdited.connect(self._save_desktop_layout)
+        return self.desktop_win
+
+    def _refresh_desktop(self) -> None:
+        if self.widget is self.desktop_win:
+            view = self._desktop_view(self.widget.property("privateMode"))
+            if view != self._desktop_data:
+                self._desktop_data = view
+                self.widget.setProperty("view", view)
+
+    def _save_display_preferences(self, **changes) -> bool:
+        # 仅变动界面偏好，不重启巡检计时器，不改开机启动项。
+        try:
+            save_settings({**self.settings, **changes})
+        except (RuntimeError, OSError):
+            log.exception("保存显示偏好失败")
+            self.tray.showMessage("学习通小助手", "显示偏好未保存，请检查本地数据目录")
+            return False
+        self.settings.update(changes)
+        self.detail_bridge.set_settings(self.settings)
+        return True
+
+    def _save_desktop_layout(self) -> None:
+        w = self.desktop_win
+        fit_desktop(w)
+        layout = {"x": w.x(), "y": w.y(), "zoom": w.property("zoom"),
+                  "auto_place": w.property("autoPlace"), "shade": w.property("shade"),
+                  "folded": w.property("folded"), "private": w.property("privateMode")}
+        self._refresh_desktop()
+        self._save_display_preferences(desktop_layout=layout)
+
+    def _select_widget(self, window) -> None:
+        self.display_action.setChecked(window is self.desktop_win)
+        if self.widget is window:
+            return
+        self.widget.hide()
+        self.widget = window
+        self._refresh_desktop()
+        if self.detail_win.isVisible():
+            self._mini_visible_before_detail = True
+        else:
+            self._show_widget()
+
+    def _switch_from_tray(self, checked: bool) -> None:
+        mode = "desktop" if checked else "floating"
+        try:
+            window = self._get_widget(mode)
+        except RuntimeError:
+            log.exception("桌面组件加载失败")
+            self.tray.showMessage("学习通小助手", "无法加载桌面组件，保留原显示模式")
+        else:
+            if self._save_display_preferences(display_mode=mode):
+                self._select_widget(window)
+        self.display_action.setChecked(self.widget is self.desktop_win)
+
+    def _show_widget(self) -> None:
+        if self.widget is self.desktop_win:
+            fit_desktop(self.widget)
+            self.widget.showNormal()
+            self.widget.lower()
+        else:
+            self.widget.show()
+
     # ---------- 装配 ----------
 
     def _wire(self) -> None:
@@ -486,6 +566,7 @@ class App:
         # 详情窗作业页：刷新走 worker 线程，结果回 UI 渲染
         self.worker.hw_ready.connect(self._on_hw_ready)
         self.worker.extras_ready.connect(self._on_extras_ready)
+        self.detail_bridge.hwChanged.connect(self._refresh_desktop)
 
     def _on_extras_ready(self, kind: str, ok: bool) -> None:
         self.detail_bridge.set_refreshing(False)
@@ -501,10 +582,14 @@ class App:
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(tray_icon())
         self.tray.setToolTip("学习通小助手")
-        m = QMenu()
+        self.tray_menu = m = QMenu()
         m.addAction("检查新动态", self.scan_now)
         m.addAction("打开详情", self.show_detail)
-        m.addAction("显示/隐藏小窗", self.toggle_widget)
+        m.addAction("显示/隐藏组件", self.toggle_widget)
+        self.display_action = m.addAction("桌面组件模式")
+        self.display_action.setCheckable(True)
+        self.display_action.triggered.connect(self._switch_from_tray)
+        m.addAction("设置", lambda: self.show_detail("设置"))
         m.addSeparator()
         m.addAction("退出", self.quit)
         self.tray.setContextMenu(m)
@@ -542,7 +627,8 @@ class App:
         """Alt+Shift+C 全局唤起/隐藏小窗（被占用则静默跳过，托盘仍可用）。"""
         import ctypes
         try:
-            hwnd = int(self.widget.winId())
+            # 悬浮窗的句柄在切换模式后仍保留，不重复注册全局热键。
+            hwnd = int(self.floating_win.winId())
             ok = ctypes.windll.user32.RegisterHotKey(
                 None if hwnd == 0 else hwnd, 1,
                 MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, ord("C"))
@@ -582,7 +668,7 @@ class App:
         self.worker.trigger.emit(False)   # 反馈=小窗同步图标旋转，不发托盘气泡
 
     def show_detail(self, tab: str = "") -> None:
-        idx = {"动态": 0, "作业": 1, "考试": 2, "通知": 3, "设置": 4}.get(tab, 0)
+        idx = {"动态": 0, "待办": 1, "作业": 1, "考试": 2, "通知": 3, "设置": 4}.get(tab, 0)
         if tab:
             self.detail_bridge.gotoTab(idx)
         # 单窗口在场：小窗是常驻置顶 Tool 窗，详情窗在场时若不退场，
@@ -595,8 +681,8 @@ class App:
         QMetaObject.invokeMethod(self.detail_win, "requestOpen")
         self.detail_win.raise_()
         self.detail_win.requestActivate()
-        if idx <= 1:   # 只有动态/作业页吃作业数据，从考试/通知进来别白拉
-            self.worker.hw_request.emit()
+        if idx == 1 and not self.store.last_scan and not self.bridge.scanning:
+            self.detail_bridge.refreshHw()
         self.detail_bridge.set_timeline(self.store.timeline(limit=60))
         self._push_extras()
 
@@ -621,18 +707,19 @@ class App:
             return
         self._detail_pos = (int(self.detail_win.x()), int(self.detail_win.y()))
         if self._mini_visible_before_detail:
-            self.widget.show()
+            self._show_widget()
             self._mini_visible_before_detail = False
 
     def toggle_widget(self) -> None:
-        # 详情窗在场时热键 = 收起详情回到小窗（先记状态再收，
-        # visibleChanged 会把小窗唤回，这里显式 show 双保险）
+        # 先等详情窗退出动画结束，再让 visibleChanged 唤回当前组件。
         if self.detail_win.isVisible():
-            self._mini_visible_before_detail = False
+            self._mini_visible_before_detail = True
             QMetaObject.invokeMethod(self.detail_win, "requestClose")
-            self.widget.show()
             return
-        self.widget.setVisible(not self.widget.isVisible())
+        if self.widget.isVisible() and self.widget.visibility() != self.widget.Visibility.Minimized:
+            self.widget.hide()
+        else:
+            self._show_widget()
 
     def _on_toast(self, title: str, body: str, tab: str = "") -> None:
         cb = None
@@ -671,11 +758,9 @@ class App:
         self.notifier.toast_text("已从看板隐藏", "详情窗作业页底部可全部恢复")
 
     def _on_unignore_all(self) -> None:
-        n = self._ignored_count()   # 先算：名单里可能躺着陈年条目
         self.store.unignore_hw_all()
         self.store.save()
         self._refresh_ddl()
-        self.detail_bridge.settingsApplied.emit(f"已恢复 {n} 条作业")
 
     def _on_export_ics(self) -> None:
         """课表缓存 → .ics（手机日历导入；复用协议层 build_ics）。"""
@@ -710,36 +795,21 @@ class App:
             return
         self.detail_bridge.settingsApplied.emit(f"已导出：{os.path.basename(path)}")
 
-    def _ddl_rows(self) -> list[dict]:
-        return ddl_view(self.store.get_deadlines(),
-                        ignores=self.store.hw_ignores())
+    def _refresh_ddl(self, *, force=True) -> None:
+        board = task_view(self.store)
+        rows = [row for row in board["items"] if row["kind"] == "作业"]
+        self.bridge.set_ddl(rows, force=force)
+        self.detail_bridge.set_board(board)
+        ignores = set(self.store.hw_ignores())
+        hidden = sum(self.store.hw_is_ignored(row, ignores) for row in self.store.get_deadlines())
+        self.bridge.set_ignored(hidden)
+        self.detail_bridge.set_hw_ignored(hidden)
+        self._refresh_desktop()
 
-    def _ignored_count(self) -> int:
-        from assistant.store import Store
-        keys = {Store.hw_key(r.get("course", ""), r.get("title", ""),
-                             r.get("url", ""))
-                for r in self.store.get_deadlines()}
-        return sum(1 for k in self.store.hw_ignores() if k in keys)
-
-    def _refresh_ddl(self) -> None:
-        rows = self._ddl_rows()
-        self.bridge.set_ddl(rows, force=True)
-        self.detail_bridge.set_hw(rows)
-        n = self._ignored_count()
-        self.bridge.set_ignored(n)
-        self.detail_bridge.set_hw_ignored(n)
-
-    def _on_hw_ready(self, items) -> None:
-        """worker 的作业结果（已按本学期课过滤）→ 落库 + 详情窗看板。
-        落库让忽略/恢复操作有同一份最新数据可滤，不会回退到旧缓存。"""
-        if items is None:
-            self.detail_bridge.set_hw(None)
-            return
-        self.store.set_deadlines([dict(r) for r in items])
-        rows = ddl_view(self.store.get_deadlines(),
-                        ignores=self.store.hw_ignores())
-        self.detail_bridge.set_hw(rows)
-        self.detail_bridge.set_hw_ignored(self._ignored_count())
+    def _on_hw_ready(self) -> None:
+        self.detail_bridge.set_refreshing(False)
+        self._refresh_ddl()
+        self._push_extras(refresh_tasks=False)
 
     def _save_detail_settings(self, merged: dict):
         """详情窗保存：校验→落盘→生效，返回 (ok, 提示)。"""
@@ -756,10 +826,15 @@ class App:
             if dnd and bad:
                 return False, "免打扰时段格式不对，应像 23:00-07:30"
             merged["dnd"] = dnd
+            mode = merged.get("display_mode", "floating")
+            if mode not in ("desktop", "floating"):
+                return False, "显示模式无效"
+            window = self._get_widget(mode)
             save_settings(merged)
             from assistant.ui.detail import set_autostart
             set_autostart(bool(merged.get("autostart")))
             self.on_settings(merged)
+            self._select_widget(window)
             return True, "已保存"
         except Exception as e:
             log.error("保存设置失败：%s", e)
@@ -778,6 +853,8 @@ class App:
             self.show_detail(tab="作业")
         elif name == "open_detail_exam":
             self.show_detail(tab="考试")
+        elif name == "open_settings":
+            self.show_detail(tab="设置")
         elif name == "hw_unignore_all":
             self._on_unignore_all()
         elif name == "mark_read":
@@ -796,13 +873,13 @@ class App:
         self.tray.setToolTip("学习通小助手")
 
     def _on_snapshot(self, snap: dict, ddl_force: bool = False) -> None:
+        self._latest_snapshot = snap
         self.bridge.set_snapshot(snap)
         self.bridge.set_events(self.store.timeline(limit=20))
         self.detail_bridge.set_timeline(self.store.timeline(limit=60))
-        self.bridge.set_ddl(self._ddl_rows(), force=ddl_force)
-        self.bridge.set_ignored(self._ignored_count())
+        self._refresh_ddl(force=ddl_force)
         self._push_grid()
-        self._push_extras()
+        self._push_extras(refresh_tasks=False)
 
     def run(self) -> int:
         code = self.qapp.exec()
@@ -866,12 +943,19 @@ def main() -> int:
     if not _grab_mutex():   # 双冷启动竞态：管道探测都失败时靠互斥量兜底
         print("学习通小助手已在运行（互斥锁被占）")
         return 0
-    app = App()
+    from xuexitong_mcp.storage import StorageError
+    try:
+        app = App()
+    except (StorageError, OSError) as exc:
+        from PySide6.QtWidgets import QMessageBox
+        _qt = QApplication.instance() or QApplication(sys.argv)
+        QMessageBox.critical(None, "无法读取本地数据", str(exc))
+        return 1
     server = QLocalServer()
     if not server.listen(LOCK_NAME):   # 锁没拿到（同名管道被占）必须退出，
         print("学习通小助手已在运行（锁被占用）")  # 否则就双实例双托盘了
         return 0
-    app.widget.show()   # 桌面小组件的意义就是开机可见；藏进托盘走"显示/隐藏"
+    app._show_widget()
     return app.run()
 
 
@@ -884,7 +968,7 @@ def _screenshot_mode() -> int:
     out = sys.argv[sys.argv.index("--screenshot") + 1] \
         if len(sys.argv) > sys.argv.index("--screenshot") + 1 else "shot.png"
     base = out.replace(".png", "")
-    app = App(startup_scan=False)   # 截图模式不跑巡检：防线程析构竞态
+    app = App(startup_scan=False, floating_only=True)
     app.widget.show()
 
     def shoot(path: str):

@@ -14,10 +14,11 @@ class DetailBridge(QObject):
     noticesChanged = Signal()         # 通知中心列表
     tabRequested = Signal(int)        # python → QML：打开时落到指定页
     settingsApplied = Signal(str)     # python → QML：保存结果提示文案
+    displayModeChanged = Signal(str)  # 托盘切换后同步设置页
     refreshingChanged = Signal()      # 手动刷新进行中（⟳ 旋转反馈）
     hwOpenRequested = Signal(str, str, str)   # url, course, title → app
     hwIgnoreRequested = Signal(str, str, str)  # course, title, url → app
-    unignoreRequested = Signal()              # 清空忽略名单 → app
+    unignoreRequested = Signal()
     icsRequested = Signal()                   # 导出课表 .ics → app
     ignoredChanged = Signal()
 
@@ -31,8 +32,9 @@ class DetailBridge(QObject):
         self._refresh_extra_cb = refresh_extra_cb or (lambda k: None)
         self._notice_read_cb = notice_read_cb or (lambda k: None)
         self._timeline: list = []
-        self._hw: list = []
-        self._hw_failed = False
+        self._board = {"items": [], "total": 0, "complete": False, "urgent": 0,
+                       "counts": {"作业": 0, "考试": 0, "任务点": 0, "活动": 0}, "points_left": 0,
+                       "warning": "正在读取待办…", "issues": []}
         self._exams: list = []
         self._notices: list = []
         self._progress = {"rows": [], "otherRows": [], "totalLeft": 0,
@@ -60,17 +62,13 @@ class DetailBridge(QObject):
             self._timeline = rows
             self.timelineChanged.emit()
 
-    def set_hw(self, items) -> None:
-        """items：ddl_view 行列表；None=获取失败。"""
-        if items is None:
-            self._hw_failed = True
-            self._hw = []
-        else:
-            self._hw_failed = False
-            self._hw = items
-        self.hwChanged.emit()
+    def set_board(self, board: dict) -> None:
+        if self._board != board:
+            self._board = board
+            self.hwChanged.emit()
 
     def set_exams(self, rows: list) -> None:
+        """仅在融合后的考试缓存有变化时更新考试页。"""
         if rows != self._exams:
             self._exams = rows
             self.examsChanged.emit()
@@ -100,11 +98,8 @@ class DetailBridge(QObject):
     @Property("QVariantList", notify=timelineChanged)
     def timeline(self): return self._timeline
 
-    @Property("QVariantList", notify=hwChanged)
-    def hw(self): return self._hw
-
-    @Property(bool, notify=hwChanged)
-    def hwFailed(self): return self._hw_failed
+    @Property("QVariantMap", notify=hwChanged)
+    def board(self): return self._board
 
     @Property("QVariantList", notify=examsChanged)
     def exams(self): return self._exams
@@ -122,7 +117,17 @@ class DetailBridge(QObject):
     def hwIgnored(self): return self._ignored_hw
 
     @Property("QVariantMap", constant=True)
-    def settings(self): return self._settings
+    def settings(self):
+        # 已保存的授权码只交给通知模块，界面只需知道是否已配置。
+        values = dict(self._settings)
+        values["smtp_configured"] = bool(values.pop("smtp_pass", ""))
+        return values
+
+    def set_settings(self, settings: dict) -> None:
+        changed = self._settings.get("display_mode") != settings.get("display_mode")
+        self._settings = dict(settings)
+        if changed:
+            self.displayModeChanged.emit(settings.get("display_mode", "floating"))
 
     # ---------- QML → Python ----------
 
@@ -130,16 +135,21 @@ class DetailBridge(QObject):
     def saveSettings(self, vals) -> None:
         merged = dict(self._settings)
         merged.update({k: vals.get(k) for k in (
-            "theme", "scan_interval_min", "toast_enabled", "dnd",
+            "theme", "display_mode", "scan_interval_min", "toast_enabled", "dnd",
             "autostart", "email_enabled", "email_to", "smtp_host",
             "smtp_user", "smtp_pass") if k in vals})
+        if vals.get("smtp_pass") is None:
+            merged["smtp_pass"] = self._settings.get("smtp_pass", "")
         ok, msg = self._save_cb(merged)
-        self._settings = merged
+        if ok:
+            self.set_settings(merged)
         self.settingsApplied.emit(msg or ("已保存" if ok else "保存失败"))
 
     @Slot()
     def refreshHw(self) -> None:
-        self._refresh_hw_cb()
+        if not self._refreshing:
+            self.set_refreshing(True)
+            self._refresh_hw_cb()
 
     @Slot(str)
     def refreshExtra(self, kind: str) -> None:
@@ -155,9 +165,9 @@ class DetailBridge(QObject):
     def openHw(self, url: str, course: str, title: str) -> None:
         self.hwOpenRequested.emit(url, course, title)
 
-    @Slot(str, str)
-    def ignoreHw(self, course: str, title: str) -> None:
-        self.hwIgnoreRequested.emit(course, title)
+    @Slot(str, str, str)
+    def ignoreHw(self, course: str, title: str, url: str) -> None:
+        self.hwIgnoreRequested.emit(course, title, url)
 
     @Slot()
     def unignoreAll(self) -> None:

@@ -29,6 +29,7 @@ dependencies = [
     "mcp>=1.2.0,<3",
     "requests>=2.28",
     "pycryptodome>=3.18",
+    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -38,7 +39,12 @@ xuexitong-cli = "xuexitong_mcp.cli:main"
 xxt = "xuexitong_mcp.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/DanMo661/xuexitong-cli"
+Homepage = "https://github.com/GaNL1r/assist"
+Upstream = "https://github.com/DanMo661/xuexitong-cli"
 
 [tool.setuptools]
 packages = ["xuexitong_mcp"]
+
+[tool.pytest.ini_options]
+# tools/ 中的桌面验收脚本只应显式运行。
+testpaths = ["tests"]

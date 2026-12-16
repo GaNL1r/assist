@@ -297,7 +297,7 @@ Window {
                 }
                 Repeater {
                     // 下标即 Glyphs 图标种类：0=Dot 今天 1=Grid 课表 2=Doc 作业 3=Pulse 动态
-                    model: ["今天", "课表", "作业", "动态"]
+                    model: ["今天", "课表", "待办", "动态"]
                     delegate: Item {
                         x: index * (tabBar.width / 4)
                         width: tabBar.width / 4; height: 40

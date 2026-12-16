@@ -116,7 +116,8 @@ Window {
                 spacing: 2
                 WinBtn {
                     kind: "refresh"
-                    busy: DBridge.refreshing
+                    busy: DBridge.refreshing || Bridge.scanning
+                    enabled: !busy
                     onClicked: {
                         if (bar.currentIndex === 0) Bridge.action("scan_now")
                         else if (bar.currentIndex === 1) DBridge.refreshHw()
@@ -151,7 +152,7 @@ Window {
             color: Ui.Theme.card
             // 下标 ≠ 图标种类：这里显式配对 [kind, label]
             // kinds: 3=Pulse 2=Doc 4=Clock 8=List(通知) 6=Sliders
-            readonly property var items: [[3, "动态"], [2, "作业"], [4, "考试"], [8, "通知"], [6, "设置"]]
+            readonly property var items: [[3, "动态"], [2, "待办"], [4, "考试"], [8, "通知"], [6, "设置"]]
             Row {
                 anchors.fill: parent
                 Repeater {
@@ -295,6 +296,7 @@ Window {
                                     spacing: 2
                                     Text {
                                         width: parent.width
+                                        textFormat: Text.PlainText
                                         text: modelData.course
                                         color: Ui.Theme.fg2; font.pixelSize: 10
                                         font.family: Ui.Theme.fontFamily
@@ -302,6 +304,7 @@ Window {
                                     }
                                     Text {
                                         width: parent.width
+                                        textFormat: Text.PlainText
                                         text: modelData.title
                                         color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsBody
                                         font.family: Ui.Theme.fontFamily
@@ -412,28 +415,18 @@ Window {
                     Column {
                         id: hwCol
                         width: parent.width; spacing: 8
-                        Rectangle {
-                            visible: DBridge.hwFailed
-                            width: parent.width; height: 56; radius: Ui.Theme.radiusLg
-                            color: Ui.Theme.dangerSoft
-                            Text {
-                                anchors.centerIn: parent
-                                text: "作业获取失败，点右上「⟳ 刷新」重试"
-                                color: Ui.Theme.danger; font.pixelSize: Ui.Theme.fsBody
-                                font.family: Ui.Theme.fontFamily
-                            }
-                        }
+                        TaskHeader { id: taskHeader; width: hwCol.width }
                         // 空态：成功语义（图标井 + 粗标题 + 副文）
                         Rectangle {
-                            visible: !DBridge.hwFailed && DBridge.hw.length === 0
+                            visible: DBridge.board.complete && DBridge.board.total === 0
                                      && DBridge.hwIgnored === 0
                             width: parent.width; height: 96; radius: Ui.Theme.radiusLg
                             color: "#FFFFFF"
                             Column {
-                                anchors.centerIn: parent; spacing: 6
+                                anchors.centerIn: parent; width: parent.width; spacing: 6
                                 Item {
                                     width: 32; height: 32
-                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    x: (parent.width - width) / 2
                                     Rectangle { anchors.fill: parent; radius: 16; color: Ui.Theme.okSoft }
                                     Glyphs {
                                         anchors.centerIn: parent
@@ -443,21 +436,21 @@ Window {
                                     }
                                 }
                                 Text {
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    text: "没有待交的作业"
+                                    width: parent.width; horizontalAlignment: Text.AlignHCenter
+                                    text: "当前没有待办"
                                     color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsTitle; font.weight: Font.DemiBold
                                     font.family: Ui.Theme.fontFamily
                                 }
                                 Text {
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    text: "都交完了，真省心"
+                                    width: parent.width; horizontalAlignment: Text.AlignHCenter
+                                    text: "数据随每轮巡检更新"
                                     color: Ui.Theme.fg3; font.pixelSize: Ui.Theme.fsCap
                                     font.family: Ui.Theme.fontFamily
                                 }
                             }
                         }
                         Repeater {
-                            model: DBridge.hw
+                            model: taskHeader.results
                             delegate: Rectangle {
                                 id: hwCard
                                 width: hwCol.width; height: 64
@@ -485,7 +478,7 @@ Window {
                                     anchors.right: parent.right; anchors.rightMargin: 6
                                     spacing: 4
                                     Rectangle {
-                                        visible: hwCardHover.hovered
+                                        visible: hwCardHover.hovered && modelData.kind === "作业"
                                         width: goTxt.width + 12; height: 18; radius: 9
                                         color: Ui.Theme.primarySoft
                                         Text {
@@ -504,7 +497,7 @@ Window {
                                         }
                                     }
                                     Rectangle {
-                                        visible: hwCardHover.hovered
+                                        visible: hwCardHover.hovered && modelData.kind === "作业"
                                         width: 18; height: 18; radius: 9
                                         color: Ui.Theme.track
                                         Text {
@@ -528,7 +521,8 @@ Window {
                                     color: modelData.cbg || Ui.Theme.track
                                     Text {
                                         anchors.centerIn: parent
-                                        text: modelData.course.length > 0 ? modelData.course[0] : "?"
+                                        textFormat: Text.PlainText
+                                        text: modelData.course.length > 0 ? modelData.course[0] : "考"
                                         color: modelData.cfg || Ui.Theme.fg2
                                         font.pixelSize: 12; font.bold: true
                                         font.family: Ui.Theme.fontFamily
@@ -541,13 +535,15 @@ Window {
                                     spacing: 3
                                     Text {
                                         width: parent.width
-                                        text: modelData.course
+                                        textFormat: Text.PlainText
+                                        text: (modelData.stale ? "上次同步 · " : "") + (modelData.source || modelData.kind) + (modelData.course ? " · " + modelData.course : "")
                                         color: Ui.Theme.fg3; font.pixelSize: 10
                                         font.family: Ui.Theme.fontFamily
                                         elide: Text.ElideRight
                                     }
                                     Text {
                                         width: parent.width
+                                        textFormat: Text.PlainText
                                         text: modelData.title
                                         color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsBody
                                         font.weight: Font.Medium
@@ -586,7 +582,7 @@ Window {
                             Text {
                                 anchors.centerIn: parent
                                 text: "已隐藏 " + DBridge.hwIgnored
-                                      + " 条作业（不打算交的）· 点击全部恢复"
+                                      + " 条 · 点击恢复"
                                 color: Ui.Theme.fg2; font.pixelSize: 10
                                 font.family: Ui.Theme.fontFamily
                             }
@@ -613,6 +609,7 @@ Window {
 
                 Flickable {
                     id: setFlick
+                    objectName: "settings-scroll"
                     anchors.top: parent.top; anchors.bottom: saveBtn.top
                     anchors.bottomMargin: 16
                     anchors.left: parent.left; anchors.right: parent.right
@@ -627,6 +624,7 @@ Window {
 
                     // 表单状态（挂 Flickable 上；保存时打包回 DBridge）
                     property string theme
+                    property string displayMode: "floating"
                     property int interval
                     property bool toastOn
                     property string dnd
@@ -635,11 +633,12 @@ Window {
                     property string emailTo
                     property string smtpHost
                     property string smtpUser
-                    property string smtpPass
+                    property var smtpPass: null
 
                     Component.onCompleted: {
                         const s = DBridge.settings
                         theme = s.theme || "light"
+                        displayMode = s.display_mode === "desktop" ? "desktop" : "floating"
                         interval = s.scan_interval_min || 30
                         toastOn = s.toast_enabled !== false
                         dnd = s.dnd || "23:00-07:30"
@@ -648,7 +647,6 @@ Window {
                         emailTo = s.email_to || ""
                         smtpHost = s.smtp_host || ""
                         smtpUser = s.smtp_user || ""
-                        smtpPass = s.smtp_pass || ""
                     }
 
                     Column {
@@ -686,6 +684,44 @@ Window {
                             Column {
                                 id: genCol
                                 x: 14; y: 8; width: parent.width - 28; spacing: 0
+
+                                Item {
+                                    width: parent.width; height: 48
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "显示模式"; color: Ui.Theme.fg
+                                        font.pixelSize: Ui.Theme.fsBody; font.family: Ui.Theme.fontFamily
+                                    }
+                                    Rectangle {
+                                        x: 96; anchors.verticalCenter: parent.verticalCenter
+                                        width: 208; height: 34; radius: 17; color: Ui.Theme.track
+                                        Row {
+                                            anchors.centerIn: parent
+                                            Repeater {
+                                                model: ["floating", "desktop"]
+                                                delegate: Button {
+                                                    id: option
+                                                    required property string modelData
+                                                    objectName: "mode-" + modelData
+                                                    readonly property bool chosen: setFlick.displayMode === modelData
+                                                    width: 101; height: 28
+                                                    text: modelData === "desktop" ? "桌面组件" : "悬浮窗"
+                                                    background: Rectangle {
+                                                        radius: 14
+                                                        color: option.chosen ? Ui.Theme.primary : option.hovered ? Ui.Theme.well : "transparent"
+                                                    }
+                                                    contentItem: Text {
+                                                        text: option.text; color: option.chosen ? "white" : Ui.Theme.fg
+                                                        horizontalAlignment: Text.AlignHCenter
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        font.pixelSize: Ui.Theme.fsBody; font.family: Ui.Theme.fontFamily
+                                                    }
+                                                    onClicked: setFlick.displayMode = modelData
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
 
                                 Row {
                                     width: parent.width; height: 44
@@ -773,7 +809,7 @@ Window {
                                     label: "快捷键"
                                     Text {
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: "Alt+Shift+C 唤起/隐藏小窗"
+                                        text: "Alt+Shift+C 显示 / 隐藏当前组件"
                                         color: Ui.Theme.fg3; font.pixelSize: Ui.Theme.fsCap
                                         font.family: Ui.Theme.fontFamily
                                     }
@@ -870,9 +906,10 @@ Window {
                                 SetRow {
                                     label: "授权码"
                                     Field {
-                                        width: 200; text: setFlick.smtpPass
+                                        width: 200
+                                        placeholder: DBridge.settings.smtp_configured ? "已保存，输入可更新" : "填写授权码"
                                         echoMode: TextInput.Password
-                                        onTextChanged: setFlick.smtpPass = text
+                                        onTextEdited: setFlick.smtpPass = text
                                     }
                                 }
                             }
@@ -883,6 +920,7 @@ Window {
                 // 常驻保存按钮：一屏唯一主动作 = 实心主色胶囊，不跟滚动
                 Rectangle {
                     id: saveBtn
+                    objectName: "save-settings"
                     anchors.bottom: parent.bottom
                     anchors.left: parent.left; anchors.right: parent.right
                     height: 42; radius: 21
@@ -898,6 +936,7 @@ Window {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: DBridge.saveSettings({
                             "theme": setFlick.theme,
+                            "display_mode": setFlick.displayMode,
                             "scan_interval_min": setFlick.interval,
                             "toast_enabled": setFlick.toastOn,
                             "dnd": setFlick.dnd,
@@ -1058,6 +1097,7 @@ Window {
         Connections {
             target: DBridge
             function onTabRequested(i) { root.setTab(i) }
+            function onDisplayModeChanged(mode) { setFlick.displayMode = mode }
             function onSettingsApplied(msg) {
                 toastTxt.text = msg
                 toastHide.restart()

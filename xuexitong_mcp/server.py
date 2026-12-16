@@ -40,10 +40,11 @@ except ImportError as _err_dep:
     ) from None
 
 from . import __version__
+from .tasks import fetch_board, format_board, issue, warning
 
 _INSTRUCTIONS = (
     "学习通(超星)只读查询工具：课表（含真实日期/导出 .ics 日历）、课程、资料（递归搜索）、"
-    "作业（含截止时间/得分/全课程截止看板）、考试、章节进度（含全课程进度总览）、"
+    "待办汇总（含课堂活动和任务包）、作业、考试、章节进度、"
     "通知（含关键词搜索）、云盘、个人资料。本服务只做查询，"
     "不提供签到/刷课/答题等任何写入功能。未登录时所有工具会自动尝试用 "
     "config.json 或环境变量里的凭据登录。"
@@ -316,11 +317,13 @@ def list_homework(course: str) -> str:
     except Exception as e:
         return f"查询作业失败: {_fmt(e)}"
     lines = [f"《{found['name']}》作业列表:"]
+    if data.get("partial"):
+        lines.insert(0, warning([issue("作业", found, "部分条目无法识别")]))
     if data["progress"]:
         lines.append(f"完成进度: {data['progress'][0]}/{data['progress'][1]}")
     for it in data["items"]:
         lines.append(f"{it['index']:>2}. {it['title']} | {it['status'] or '状态未知'}")
-    if not data["items"]:
+    if not data["items"] and not data.get("partial"):
         lines.append("（本课程暂无作业）")
     else:
         lines.append("提示: 需要某份作业的截止时间/得分时，"
@@ -360,6 +363,17 @@ def get_homework_detail(course: str, index: int) -> str:
 
 
 @mcp.tool()
+def get_task_overview(urgent_only: bool = False, refresh: bool = False) -> str:
+    """所有课程的待交作业、考试、章节任务点、课堂活动和任务包。urgent_only 只列出 24 小时内的事项。
+    含读取失败提示，结果不完整时可传 refresh=True 重试。"""
+    client = _client()
+    login_state = client.ensure_login()
+    if not login_state.ok:
+        return "无法确认待办，请检查登录状态。"
+    return format_board(fetch_board(client, refresh=refresh), urgent_only)
+
+
+@mcp.tool()
 def get_homework_deadlines(course: str = "", horizon_days: int = 90) -> str:
     """待完成作业截止看板：扫全部课程（或 course 指定一门）里尚未提交的作业，
     逐份取截止时间，按「未来（近→远）→ 已过期 → 截止未知」排序。
@@ -370,11 +384,13 @@ def get_homework_deadlines(course: str = "", horizon_days: int = 90) -> str:
     if not lg.ok:
         return lg.msg
     try:
-        rows = s.fetch_deadline_overview(course or None, horizon_days)
+        issues = []
+        rows = s.fetch_deadline_overview(course or None, horizon_days, issues=issues)
     except Exception as e:
         return f"查询截止看板失败: {_fmt(e)}"
     today = datetime.now().date()
-    lines = [f"待完成作业 {len(rows)} 项"
+    lines = [warning(issues)] if issues else []
+    lines += [f"已读到待完成作业 {len(rows)} 项"
              + (f"（课程筛选：{course}）" if course else "（全部课程）") + ":"]
     for r in rows:
         if r["deadline_dt"] is not None:
@@ -386,7 +402,7 @@ def get_homework_deadlines(course: str = "", horizon_days: int = 90) -> str:
         else:
             when = "截止未知（详情页未给出）"
         lines.append(f"{when} | {r['course']} | {r['title']} | {r['status']}")
-    if not rows:
+    if not rows and not issues:
         lines.append("（没有未完成的作业）")
     return "\n".join(lines)
 
@@ -435,6 +451,9 @@ def list_exams() -> str:
         return f"查询考试列表失败: {_fmt(e)}"
     lines = [f"共 {len(rows)} 场考试（名称 | 时间 | 时长min | 考试状态 | 作答状态 | 分数 | 方式）"]
     for tds in rows:
+        if len(tds) < 8:
+            lines.append("部分考试行无法识别，请刷新重试。")
+            continue
         lines.append(f"{tds[1]} | {tds[2]} | {tds[3]} | {tds[4]} | {tds[5]} | {tds[6]} | {tds[7]}")
     if not rows:
         lines.append("（无考试安排）")

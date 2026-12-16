@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """本地状态库：巡检增量对比的基线（已见条目）+ 事件时间线。
 
-状态文件 store.json 与 config.json 同目录，结构：
+状态文件 store.json 与 config.json 同目录，Windows 下由 DPAPI 加密。解密后的结构如下
 {
   "version": 1,
   "last_scan": "2026-09-24T10:00:00",        # 最近一次巡检（任意范围）
@@ -23,10 +23,10 @@
   ]
 }
 """
-import json
-import os
 import threading
 from datetime import datetime
+
+from xuexitong_mcp.storage import read_private, write_private
 
 TIMELINE_CAP = 500
 
@@ -48,24 +48,11 @@ class Store:
     # ---------- 基础 ----------
 
     def load(self) -> None:
-        if os.path.exists(self.path):
-            try:
-                with open(self.path, encoding="utf-8") as f:
-                    d = json.load(f)
-                # 兼容缺字段
-                d.setdefault("courses", {})
-                d.setdefault("seen_notices", [])
-                d.setdefault("timeline", [])
-                self._data = d
-            except Exception:
-                pass  # 状态损坏就从空基线重来，宁可重报不漏报
+        self._data.update(read_private(self.path))
 
     def save(self) -> None:
         with self._lock:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, self.path)
+            write_private(self.path, self._data)
 
     # ---------- 巡检基线 ----------
 
@@ -165,28 +152,44 @@ class Store:
             self._data["seen_exams"] = list(seen | set(keys))[:200]
             return [] if fresh else added
 
-    def set_exams(self, rows: list[dict]) -> None:
+    def set_exams(self, rows: list[dict], issues: list[dict] | None = None) -> None:
         """落库前 datetime → iso 串（json.dump 不认 datetime，直存会炸掉
         整个 store.save()——曾让持久化和退出全断，别再犯）。"""
         out = []
-        for r in rows[:60]:
+        for r in rows:
             r = dict(r)
             for k in ("start", "end"):
                 v = r.get(k)
                 r[k] = v.isoformat(timespec="seconds") if hasattr(v, "isoformat") else v
             out.append(r)
         with self._lock:
-            self._data["exams_cache"] = {"rows": out,
+            if issues:
+                old = self._data.get("exams_cache", {}).get("rows", [])
+                seen = {(r["name"], r["start"]) for r in out}
+                out += [dict(r, stale=True) for r in old if (r["name"], r["start"]) not in seen]
+            self._data["exams_cache"] = {"rows": out, "issues": issues or [],
                                          "saved_at": _now_iso()}
 
     def get_exams(self) -> list[dict]:
         with self._lock:
             return list((self._data.get("exams_cache") or {}).get("rows", []))
 
-    def set_progress(self, rows: list[dict]) -> None:
+    def set_progress(self, rows: list[dict], issues: list[dict] | None = None) -> None:
+        """失败的课保留上次进度，错误状态留给待办栏。"""
         with self._lock:
-            self._data["progress_cache"] = {"rows": rows[:80],
-                                            "date": _now_iso()[:10]}
+            old = self._data.get("progress_cache", {})
+            prev = {r.get("key") or r["course"]: r for r in old.get("rows", [])}
+            merged = []
+            for row in rows:
+                before = prev.get(row.get("key") or row["course"])
+                if row.get("error") and before:
+                    row = dict(before, stale=True, error=row["error"])
+                merged.append(row)
+            if issues:
+                keys = {r.get("key") or r["course"] for r in rows}
+                merged.extend(dict(r, stale=True) for k, r in prev.items() if k not in keys)
+            self._data["progress_cache"] = {"rows": merged, "issues": issues or [],
+                                            "date": _now_iso()[:10] if not issues else ""}
 
     def get_progress(self) -> list[dict]:
         with self._lock:
@@ -307,15 +310,11 @@ class Store:
                        and e.get("kind") not in ("reminder", "classup")
                        and (not last_read or (e.get("time", "") > last_read)))
 
-    def set_active(self, active_courseids: set[str]) -> None:
-        """按当前学期课表标记活跃课程（入参为纯 courseid 集合）。
-
-        store 键是 courseid|clazzid 复合键，这里按前缀匹配：
-        课表里出现的课程全部标活跃；历史课退出巡检范围。
-        """
+    def set_active(self, active_keys: set[str]) -> None:
+        """按课表匹配的 courseid|clazzid 标记活跃班级。"""
         with self._lock:
             for cid_key, cs in self._data["courses"].items():
-                cs["active"] = cid_key.split("|")[0] in active_courseids
+                cs["active"] = cid_key in active_keys
 
     def active_courses(self) -> list[tuple[str, dict]]:
         with self._lock:
@@ -326,6 +325,7 @@ class Store:
     # ---------- 课表持久缓存（启动秒开，后台巡检时刷新） ----------
 
     def get_schedule(self) -> dict:
+        """学习通专用，巡检用这里的课程与班级标识关联待办。"""
         with self._lock:
             return self._data.get("schedule_cache") or {}
 
@@ -337,22 +337,65 @@ class Store:
                 "saved_at": _now_iso(),
             }
 
-    # ---------- DDL 持久缓存（巡检线程写，小窗作业页读） ----------
-
-    def set_deadlines(self, items: list[dict]) -> None:
+    def set_deadlines(self, items: list[dict], issues: list[dict] | None = None) -> None:
+        """只有读取成功的课程才能清掉旧待办。旧版缓存缺少班级标识时按课程名回退。"""
+        issues = issues or []
         rows = []
-        for r in items[:60]:
-            dt_ = r.get("deadline_dt")
-            rows.append({"course": r.get("course", ""),
-                         "title": r.get("title", ""),
-                         "status": r.get("status", ""),
-                         "url": r.get("url", "") or "",
-                         "courseUrl": r.get("courseUrl", "") or "",
-                         "deadline": r.get("deadline"),
-                         "deadline_iso": dt_.isoformat() if dt_ else None})
+        for item in items:
+            row = dict(item)
+            deadline = row.pop("deadline_dt", None)
+            row["deadline_iso"] = deadline.isoformat() if deadline else row.get("deadline_iso")
+            rows.append(row)
         with self._lock:
-            self._data["deadlines_cache"] = {"items": rows,
-                                             "saved_at": _now_iso()}
+            old = self._data.get("deadlines_cache", {}).get("items", [])
+            missing = {e["key"] for e in issues if e["source"] == "作业"}
+            names = {e["course"] for e in issues if e["source"] == "作业"}
+            unknown = any(e["source"] in ("课程列表", "登录", "同步") for e in issues)
+            seen = {(r.get("key") or r["course"], r.get("url") or r["title"]): r for r in rows}
+            for row in old:
+                key = row.get("key")
+                failed = key in missing if key else row["course"] in names
+                identity = (key or row["course"], row.get("url") or row["title"])
+                current = seen.get(identity)
+                if current and current.get("detail_error") and row.get("deadline_iso"):
+                    # 仅在桌面缓存里补回已知时间，不用于新的截止提醒。
+                    current.update(deadline_iso=row["deadline_iso"], stale=True)
+                elif not current and (unknown or failed):
+                    rows.append(dict(row, stale=True))
+            self._data["deadlines_cache"] = {"items": rows, "issues": issues,
+                                              "saved_at": _now_iso()}
+
+    def set_activities(self, rows: list[dict], issues: list[dict]) -> None:
+        """以课程、班级、来源区分缓存，任务包失败不影响已读的课堂活动。"""
+        with self._lock:
+            old = self._data.get("activities_cache", {}).get("rows", [])
+            failed = {(e["key"], e["source"]) for e in issues}
+            unknown = any(not e["key"] for e in issues)
+            seen = {(r["key"], r["source"], r["id"]) for r in rows}
+            cached = [dict(r, stale=True) for r in old
+                      if (unknown or (r["key"], r["source"]) in failed)
+                      and (r["key"], r["source"], r["id"]) not in seen]
+            self._data["activities_cache"] = {"rows": rows + cached, "issues": issues}
+
+    def get_activities(self) -> list[dict]:
+        with self._lock:
+            return list(self._data.get("activities_cache", {}).get("rows", []))
+
+    def task_issues(self) -> list[dict]:
+        """各类数据独立记录读取结果，首次同步前不能显示全部完成。"""
+        from xuexitong_mcp.tasks import issue
+        with self._lock:
+            issues = []
+            for name, label in (("deadlines", "作业"), ("exams", "考试"),
+                                ("progress", "任务点"), ("activities", "课程活动")):
+                cache = self._data.get(name + "_cache")
+                if not cache or "issues" not in cache:
+                    issues.append(issue(label, reason="尚未同步"))
+                else:
+                    for problem in cache["issues"]:
+                        if problem not in issues:
+                            issues.append(problem)
+            return issues
 
     def get_deadlines(self) -> list[dict]:
         with self._lock:
@@ -373,6 +416,13 @@ class Store:
             if k not in ig:
                 ig.append(k)
             del ig[:-200]
+
+    @classmethod
+    def hw_is_ignored(cls, row: dict, ignores: set[str]) -> bool:
+        """匹配当前链接或旧版只记课程和标题的忽略键。"""
+        course, title = row.get("course", ""), row.get("title", "")
+        return (cls.hw_key(course, title, row.get("url", "")) in ignores
+                or cls.hw_key(course, title) in ignores)
 
     def unignore_hw_all(self) -> int:
         """清空忽略名单，返回清掉几条。"""
@@ -411,11 +461,11 @@ class Store:
                 q.append(dict(evt))
 
     def pop_pending(self) -> list[dict]:
-        """取走全部待补弹事件（调用方负责在合适时机 Toast）。"""
+        """取走全部待补弹事件。"""
         with self._lock:
-            q = self._data.get("pending_silent", [])
+            pending = self._data.get("pending_silent", [])
             self._data["pending_silent"] = []
-            return q
+            return pending
 
     def timeline(self, limit: int = 100) -> list[dict]:
         # 按事件自身时间倒排（通知事件带 sendTime 后，插入序≠时间序）。

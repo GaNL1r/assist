@@ -85,13 +85,12 @@ def test_exam_summary():
 
 def test_exams_cache_roundtrip_via_save():
     """P0 回归：set_exams 存 datetime → save() 落盘 → 重读 → exams_view 不炸。"""
-    import json as _json
+    from xuexitong_mcp.storage import read_private
     s = _store()
     s.set_exams(parse_exam_rows(
         [_exam_row("缓存考", "2026-10-12 14:00", "2026-10-12 16:00")], now=NOW))
     s.save()   # datetime 未转 iso 时这里直接 TypeError
-    with open(s.path, encoding="utf-8") as f:
-        raw = _json.load(f)   # 文件本身必须是合法 JSON（曾截断在 "start": 处）
+    raw = read_private(s.path)
     assert raw["exams_cache"]["rows"][0]["start"] == "2026-10-12T14:00:00"
     s2 = Store(s.path)
     view = exams_view(s2.get_exams(), now=NOW)

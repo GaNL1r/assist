@@ -9,6 +9,8 @@
 纪律：只读查询 + 资料下载；不做签到/刷课/答题/提交（红线）。
 
 用法示例：
+  xxt configure                 # Windows 本地加密配置（交互输入）
+  xxt tasks [--urgent]          # 汇总待办，可只列 24 小时内的事项
   xxt status                    # 本机状态（缓存/凭据，零网络；--probe 真探测登录）
   xxt today                     # 今天有什么课
   xxt next                      # 下一节课（含倒计时，跨天跨周找）
@@ -24,7 +26,7 @@
 
 行为约定：管道/重定向时查询命令自动切 --json（XXT_TABLE=1 强制表格）；
 NO_COLOR/FORCE_COLOR 控制颜色；退出码 0 成功 / 1 一般错 / 2 未登录 /
-3 触发 9010 反爬 / 130 Ctrl+C。
+3 触发 9010 反爬 / 4 查询不完整 / 130 Ctrl+C。
 """
 from __future__ import annotations
 
@@ -34,6 +36,9 @@ import datetime as dt
 import json
 import sys
 from pathlib import Path
+
+from .tasks import fetch_board, format_board, issue, read_exams, warning
+from .storage import WINDOWS, StorageError, data_root, read_private, write_private
 
 # ---------------------------------------------------------------- 终端基础
 
@@ -117,7 +122,7 @@ def _login_or_die(cli) -> None:
         msg = str(r.msg).replace("（请调用 login 工具或检查 config.json）",
                                  "").replace("（）", "")
         print(_c(f"登录失败：{msg}".rstrip("：: ")), file=sys.stderr)
-        print("凭据：config.json（phone/password）或环境变量 "
+        print("请在 Windows 终端运行 xxt configure，或设置环境变量 "
               "CHAOXING_PHONE / CHAOXING_PASSWORD（与 MCP/桌面助手共用）",
               file=sys.stderr)
         raise SystemExit(2)
@@ -132,13 +137,13 @@ def _cached_schedule(max_age_h: float | None = None,
     （week/ics 查任意周，旧一点的缓存也优于 20+ 请求的全量拉取）。
     path 供单测注入临时 store.json。
     """
-    store = path or Path(__file__).resolve().parent.parent / "store.json"
+    store = path or data_root() / "store.json"
     try:
-        d = json.loads(store.read_text(encoding="utf-8"))
+        d = read_private(store)
         sc = d.get("schedule_cache") or {}
         if not sc.get("lessons"):
             return None
-    except Exception:
+    except OSError:
         return None
     if max_age_h is not None:
         try:
@@ -162,15 +167,12 @@ def _term_schedule(cli) -> dict:
         return sc
     sc = cli.fetch_schedule_full()
     try:
-        store = Path(__file__).resolve().parent.parent / "store.json"
-        d = json.loads(store.read_text(encoding="utf-8")) \
-            if store.exists() else {}
+        store = data_root() / "store.json"
+        d = read_private(store)
         sc["saved_at"] = dt.datetime.now().isoformat(timespec="seconds")
         d["schedule_cache"] = sc
-        tmp = store.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(store)
-    except Exception:
+        write_private(store, d)
+    except OSError:
         pass
     return sc
 
@@ -232,11 +234,36 @@ def cmd_whoami(a) -> int:
     return 0
 
 
+def cmd_configure(a) -> int:
+    """交互输入，密码不经命令行参数、历史记录或明文配置。"""
+    from getpass import getpass
+    if not WINDOWS:
+        raise StorageError("当前平台请通过 CHAOXING_PHONE / CHAOXING_PASSWORD 配置账号。")
+    if not sys.stdin.isatty():
+        raise StorageError("请在交互式终端运行 xxt configure。")
+    root = data_root()
+    path = root / "config.json"
+    cfg = read_private(path)
+    phone = input("学习通账号（手机号） ").strip()
+    if (cfg.get("phone") and str(cfg["phone"]).strip() != phone) or (
+            not cfg.get("phone") and read_private(root / "session_cookies.json")):
+        raise StorageError("切换账号请将 XXT_HOME 指向单独的数据目录，避免混用缓存。")
+    password = getpass("密码（不会显示） ")
+    if not phone or not password:
+        raise StorageError("账号和密码均不能为空，未修改配置。")
+    write_private(path, {**cfg, "phone": phone, "password": password}, verify=True)
+    print("已用 Windows 当前用户加密保存。请重启已打开的助手。")
+    return 0
+
+
 def cmd_status(a) -> int:
     """本机状态一览：默认零网络（缓存年龄/凭据配置/学期锚点）。"""
-    root = Path(__file__).resolve().parent.parent
+    root = data_root()
     sc = _cached_schedule()
-    info: dict = {"root": str(root)}
+    info: dict = {"root": str(root), "storage": "DPAPI (CurrentUser)" if WINDOWS else "内存会话"}
+    if WINDOWS:
+        for name in ("config.json", "session_cookies.json", "settings.json"):
+            read_private(root / name)
     info["config"] = (root / "config.json").exists()
     ck = root / "session_cookies.json"
     info["cookies"] = ck.exists()
@@ -264,9 +291,10 @@ def cmd_status(a) -> int:
         _print_json(info)
         return 0
     print(_c("xuexitong-cli 状态", "bold"))
+    print(_row(["本地存储", info["storage"]], [18, 40]))
     print(_row(["凭据 config.json", "已配置 ✓" if info["config"] else "缺失"], [18, 40]))
-    ck_s = "无（首次登录会生成）"
-    if info.get("cookies"):
+    ck_s = "无（首次登录会生成）" if WINDOWS else "仅在内存中保留"
+    if WINDOWS and info.get("cookies"):
         ck_s = f"存在（{info.get('cookies_age_h', '?')} 小时前保存）"
     print(_row(["会话 cookies", ck_s], [18, 40]))
     if sc:
@@ -517,6 +545,31 @@ def cmd_week(a) -> int:
     return 0
 
 
+def cmd_tasks(a) -> int:
+    """待办看板。任一来源不完整时仍输出已读数据，返回 4。"""
+    cli = _client()
+    _login_or_die(cli)
+    lessons = []
+    issues = []
+    if not a.all_courses:
+        try:
+            lessons = _term_schedule(cli).get("lessons") or []
+        except StorageError:
+            raise
+        except Exception:
+            pass
+        if not lessons:
+            issues.append(issue("课表", reason="不可用，已查询全部课程"))
+    board = fetch_board(cli, lessons=lessons, refresh=a.refresh, issues=issues)
+    if a.json:
+        if a.urgent:
+            board["items"] = [r for r in board["items"] if r["urgent"]]
+        _print_json(board)
+    else:
+        print(format_board(board, a.urgent))
+    return 0 if board["complete"] else 4
+
+
 def cmd_hw(a) -> int:
     if a.course is not None and not a.course.strip():
         # 空串若静默放行=意图收窄却被扩成全学期逐课扫描；先于登录探测
@@ -535,13 +588,10 @@ def cmd_hw(a) -> int:
             _stderr(f"本学期课表里没有包含「{a.course}」的课"
                     f"（--all-courses 可看全部课）")
             return 1
-    failed: list[str] = []
-    rows = cli.fetch_deadline_overview(only_courses=names, errors=failed)
-    if failed:
-        # 拉取失败的课静默跳过=假阴性（用户以为没作业实则拉不到）——必须亮出来
-        _stderr("⚠ 这些课的作业没拉到（可能未开放作业功能）："
-                + "、".join(_clip(n, 18) for n in failed[:6])
-                + (f" 等 {len(failed)} 门" if len(failed) > 6 else ""))
+    issues = []
+    rows = cli.fetch_deadline_overview(only_courses=names, issues=issues)
+    if issues:
+        _stderr(warning(issues))
     if a.course:
         kw = a.course.casefold()
         rows = [r for r in rows if kw in str(r["course"]).casefold()]
@@ -551,8 +601,10 @@ def cmd_hw(a) -> int:
              "deadline": _jdt(r.get("deadline_dt")) or r.get("deadline"),
              "url": r.get("url") or ""}
             for r in rows])
-        return 0
+        return 4 if issues else 0
     if not rows:
+        if issues:
+            return 4
         what = f"「{a.course}」" if a.course else ""
         print(_c(f"没有待交的作业 {what}✓", "green"))
         return 0
@@ -575,7 +627,7 @@ def cmd_hw(a) -> int:
             else:
                 left = f"{int(delta // 86400)} 天"
         print(_row([dl, left, _clip(r["course"], 22), _clip(r["title"], 40)], widths))
-    return 0
+    return 4 if issues else 0
 
 
 def _hw_status_style(status: str) -> tuple[str, str]:
@@ -635,6 +687,8 @@ def cmd_hw_ls(a) -> int:
             return 1
         raise
     items = data.get("items") or []
+    if data.get("partial"):
+        _stderr(warning([issue("作业", c, "部分条目无法识别")]))
     if a.json:
         prog = data.get("progress")
         _print_json({
@@ -643,18 +697,20 @@ def cmd_hw_ls(a) -> int:
             "items": [{"index": it["index"], "title": it["title"],
                        "status": it["status"] or "", "url": it["url"] or ""}
                       for it in items]})
-        return 0
+        return 4 if data.get("partial") else 0
     head = f"作业 {len(items)} 份"
     if data.get("progress"):
         head += f"（进度 {data['progress'][0]}/{data['progress'][1]}）"
     print(_c(c["name"], "bold"), _c(head, "cyan"))
     if not items:
+        if data.get("partial"):
+            return 4
         print(_c("（没有作业）", "dim"))
         return 0
     for line in _hw_ls_lines(data):
         print(line)
     print(_c("\n详情：xxt hw-info 课程名 序号", "dim"))
-    return 0
+    return 4 if data.get("partial") else 0
 
 
 def _hw_info_lines(d: dict) -> list[str]:
@@ -708,8 +764,9 @@ def cmd_hw_info(a) -> int:
 def cmd_exam(a) -> int:
     cli = _client()
     _login_or_die(cli)
-    from .client import parse_exam_rows
-    rows = parse_exam_rows(cli.fetch_exams())
+    rows, problems = read_exams(cli)
+    if problems:
+        _stderr(warning(problems))
     sc = _cached_schedule()
     start = _term_start(sc) if sc else None
     if start and not a.all:
@@ -720,7 +777,7 @@ def cmd_exam(a) -> int:
              "durationMin": r["durationMin"], "status": r["status"],
              "answer": r["answer"], "score": r["score"], "mode": r["mode"]}
             for r in rows])
-        return 0
+        return 4 if problems else 0
     if start and not a.all:
         print(_c(f"（只显示 {start:%Y-%m-%d} 开学后的考试；--all 看全部）",
                  "dim"))
@@ -729,6 +786,8 @@ def cmd_exam(a) -> int:
         print(_c("（无课表缓存，学期过滤未生效，往年考试也在内；"
                  "先跑一次 xxt today 建缓存）", "dim"))
     if not rows:
+        if problems:
+            return 4
         print(_c("没有考试安排", "green"))
         return 0
     widths = [22, 17, 8, 10]
@@ -739,7 +798,7 @@ def cmd_exam(a) -> int:
         print(_row([_clip(r["name"], 22), f"{r['start']:{tfmt}}",
                     f"{r['durationMin']}分",
                     _clip(r.get("status") or "?", 10)], widths))
-    return 0
+    return 4 if problems else 0
 
 
 def _notice_time(it) -> str:
@@ -1056,12 +1115,15 @@ def _cli_version() -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="xxt", description="学习通命令行（只读）",
-        epilog="凭据：与 MCP/桌面助手共用的 config.json"
-               "（包安装目录旁）或 CHAOXING_PHONE/CHAOXING_PASSWORD 环境变量。",
+        epilog="Windows 终端运行 xxt configure 可加密保存账号，也可使用 "
+               "CHAOXING_PHONE / CHAOXING_PASSWORD 环境变量。",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version",
                    version=f"xuexitong-cli {_cli_version()}")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("configure", help="在本地加密保存登录配置（Windows，零网络）")
+    s.set_defaults(fn=cmd_configure)
 
     s = sub.add_parser("whoami", help="我是谁（姓名/学校/uid）")
     s.add_argument("--json", action="store_true", help="输出 JSON（脚本/agent 友好）")
@@ -1091,10 +1153,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="输出 JSON（脚本/agent 友好）")
     s.set_defaults(fn=cmd_week)
 
+    s = sub.add_parser("tasks", help="待办汇总（作业、考试、章节任务点、课堂活动和任务包）")
+    s.add_argument("--all-courses", action="store_true", help="包括往年课")
+    s.add_argument("--urgent", action="store_true", help="列表只显示未来 24 小时事项")
+    s.add_argument("--refresh", action="store_true", help="重新读取课程和作业列表")
+    s.add_argument("--json", action="store_true", help="输出含完整性标记的 JSON")
+    s.set_defaults(fn=cmd_tasks)
+
     s = sub.add_parser("hw", help="待交作业截止看板（本学期）")
     s.add_argument("--all-courses", action="store_true",
                    help="不过滤往年课（默认只看本学期）")
-    s.add_argument("--course", default="",
+    s.add_argument("--course", default=None,
                    help="只看课名包含关键词的作业")
     s.add_argument("--json", action="store_true", help="输出 JSON（脚本/agent 友好）")
     s.set_defaults(fn=cmd_hw)
@@ -1186,7 +1255,7 @@ def main(argv=None) -> int:
     except Exception as e:  # noqa: BLE001
         print(_c(f"出错了：{e}", "red"), file=sys.stderr)
         # 退出码语义：0 成功 / 1 一般错误 / 2 未登录 / 3 触发 9010 反爬
-        # / 130 Ctrl+C——脚本和 agent 可精确分支
+        # / 4 查询结果不完整 / 130 Ctrl+C——脚本和 agent 可精确分支
         return 3 if "9010" in str(e) else 1
 
 

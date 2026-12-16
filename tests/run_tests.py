@@ -411,10 +411,10 @@ def run_all() -> int:
 
 if __name__ == "__main__":
     rc = 1 if run_all() else 0
-    # 两个独立测试文件（assistant 侧 / weekgrid 侧）一并串跑
+    # 一并运行独立的桌面和待办回归测试
     import subprocess
     here = os.path.dirname(os.path.abspath(__file__))
-    for extra in ("test_assistant.py", "test_weekgrid.py"):
+    for extra in ("test_assistant.py", "test_weekgrid.py", "test_tasks.py", "test_desktop.py"):
         r = subprocess.run([sys.executable, os.path.join(here, extra)])
         rc = rc or r.returncode
     sys.exit(rc)

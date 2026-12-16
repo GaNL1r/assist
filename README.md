@@ -1,16 +1,61 @@
-# xuexitong-cli
+# assist · 学习通只读助手
 
-> 曾用名 `chaoxing-mcp` → `Xuexitong-mcp`（GitHub 旧地址自动重定向，Python 包名保持 `xuexitong_mcp` 不变）。
+基于 [xuexitong-cli](https://github.com/DanMo661/xuexitong-cli) 改造，保留 `xxt` 命令、`xuexitong_mcp` 包名和桌面小助手。三种入口都能汇总待办，Windows 上共用当前用户加密的配置和会话。
 
-学习通（超星）三件套：**命令行 `xxt` + MCP Server + 桌面常驻小助手** —— 课表（含 .ics 日历导出）、作业截止、考试、章节任务点、通知、资料下载、云盘，全只读。终端党用 `xxt`，agent 党接 MCP（ZCode / Claude Desktop / Cursor 等），不想动手就挂桌面悬浮窗让它替你盯着。
+## 快速开始
 
-全部接口均经真实账号实测验证（2026-09 ～ 2026-10）。
+Windows PowerShell 下使用 Python 3.10 或更新版本。已有仓库和环境的用户可从更新依赖开始。
 
-## 工具列表（16 个）
+```powershell
+git clone git@github.com:GaNL1r/assist.git
+Set-Location assist
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -e .
+.\.venv\Scripts\xxt.exe configure     # 首次配置，密码输入时不回显
+.\.venv\Scripts\xxt.exe status        # 离线检查本地配置，旧版用户可先运行此命令迁移
+.\.venv\Scripts\xxt.exe tasks         # 查询待办
+.\学习通小助手.bat                     # 启动后立即返回，助手在托盘常驻
+```
+
+下文中的 `xxt` 指虚拟环境中的 `.\.venv\Scripts\xxt.exe`。只用命令行和 MCP 时，可仅安装 `pip install -e .`。未安装命令时也可以用 `python -m xuexitong_mcp.cli`。
+
+## 待办汇总和读取失败提示
+
+- 桌面待办和 `xxt tasks` 默认按本学期课表里的课程和班级编号匹配，缺少课程编号时才按课名匹配。汇总内容包括未交作业、进行中的课堂活动、未完成的课程任务包和章节任务点。考试来自学校考试列表，保留待开考和进行中且未交卷的考试。
+- 未来事项按时间排序。待开考的考试用开考时间，进行中的考试用结束时间。截止未知的项目仍显示，逾期未交的作业排在最后。24 小时筛选包含刚好 24 小时的项目。
+- 「活动」同时包含课堂活动和任务包。每个任务包展示名称和可用的完成进度，暂不展开子任务。章节任务点按课程和班级合为一项，另计剩余点数。同课不同班分别统计。
+- 读取失败时列出课程、班级和来源，其他来源正常展示。桌面保留失败部分的旧条目并标记「上次同步」，旧的截止时间不会触发新的作业提醒。点提示文字可展开详情，点「刷新重试」重新查询。只有数据完整且没有待办时才显示空状态。
+- 桌面详情窗可搜索课程或标题。手动忽略只影响桌面作业和相应提醒。桌面按巡检间隔更新，章节进度默认每日刷新，也可手动重试。
+
+```powershell
+xxt tasks --urgent               # 只列未来 24 小时的事项
+xxt tasks --refresh --json       # 重新读取课程和作业列表，返回结构化报告
+xxt tasks --all-courses          # 包括课表外的网课与往年课，逐课读取耗时更长
+```
+
+`tasks --json` 返回 `complete`、`issues`、`warning`、`total`、`counts`、`points_left`、`urgent` 和 `items`。`--urgent` 只过滤 `items`，统计值仍覆盖本次查询范围。`time` 为 ISO 8601 时间或 `null`。新报告不含作业详情链接、密码或会话内容，课程名和标题仍属于个人信息。
+
+脚本应先检查 `complete`。若为 `false`，命令返回 **退出码 4**，此时即使 `items` 为空也可能有遗漏。`hw`、`hw-ls` 和 `exam` 读取到部分结果时也使用退出码 4，并向标准错误输出提示。登录失败返回 2。
+
+MCP 工具 `get_task_overview(urgent_only=False, refresh=False)` 默认汇总全部课程。可传 `urgent_only=True` 只列紧急事项，或 `refresh=True` 跳过短期列表缓存。
+
+![待办详情、搜索和失败重试（模拟数据）](docs/assist-tasks.png)
+
+## 本地存储和隐私
+
+- Windows 用 `xxt configure` 在本地交互配置，不经过 MCP 对话或命令行参数，也不发起登录请求。更新密码时重新运行并重启助手。另可设置 `CHAOXING_PHONE` 和 `CHAOXING_PASSWORD` 环境变量。请避免把密码发给聊天客户端或写进命令历史。
+- Windows 使用 DPAPI 的当前用户范围加密 `config.json`、`session_cookies.json`、`settings.json`（含邮件授权码）和 `store.json`（课表、待办、通知等）。第一次读取旧版明文文件时，先在内存中加密并验证解密结果，再原子替换原文件。加密或解密失败会报错并保留原文件。迁移前请关闭旧版助手，迁移后旧版本无法直接读密文。历史备份不随之迁移。
+- `XXT_HOME` 可以指定数据目录，各入口应使用同一目录。源码运行默认使用仓库根目录，兼容以前放在包目录的配置。独立打包程序默认使用可执行文件所在目录，非 editable 安装默认使用用户主目录下的 `.assist`。`xxt status --json` 能查看实际目录。切换账号请使用单独的 `XXT_HOME`，防止混用会话和课表缓存。
+- 通常只有原电脑上的原 Windows 用户可以解密。同一用户权限下运行的程序也能解密。加密仅保护存储文件，无法保护屏幕、导出文件、终端输出、可选邮件通知或 MCP 客户端留存的查询结果。不要提交或分享这些文件。
+- 其他系统建议用环境变量，登录会话仅保留在内存中。旧版明文账号文件仍可读取，普通缓存未加密，`configure` 不会写出明文密码。
+
+本地存储参考 [UniversityTodos](https://github.com/linpigeon/UniversityTodos) 的 DPAPI 方案，待办聚合与分来源失败提示参考 [chaoxing-list](https://github.com/Cooanyh/chaoxing-list)。新增功能使用模拟数据和 Windows 本地加解密测试，尚未使用真实账号验证各学校返回的页面格式。
+
+## MCP 工具列表（17 个）
 
 | 工具 | 功能 | 关键参数 |
 |---|---|---|
-| `login` | 登录并持久化会话 | `phone?`, `password?` |
+| `login` | 登录，Windows 加密保存会话，建议不传参数 | `phone?`, `password?` |
 | `get_profile` | 个人资料（姓名/学校/uid/fid/学年学期） | 无 |
 | `get_schedule` | 课表；传 `week` 看某一周（含真实日期），不传看全学期汇总 | `week?` |
 | `export_schedule_ics` | 全学期课表导出 .ics 日历（学校真实节次时间，含课前 30 分钟提醒） | `save_dir`, `filename?` |
@@ -20,6 +65,7 @@
 | `download_material` | 下载资料文件到本地 | `course`, `data_id`, `save_dir`, `filename?` |
 | `list_homework` | 课程作业列表（序号/名称/提交状态/完成进度） | `course` |
 | `get_homework_detail` | 单份作业详情（题量/满分/作答起止时间/得分） | `course`, `index` |
+| `get_task_overview` | 汇总作业、考试、章节任务点、课堂活动和任务包，提示读取失败项 | `urgent_only?`, `refresh?` |
 | `get_homework_deadlines` | 全课程未交作业截止看板（未来→已过期排序；逐份查详情，稍慢） | `course?`, `horizon_days?` |
 | `list_exams` | 全校考试安排（时间/时长/状态/分数） | 无 |
 | `list_chapters` | 课程章节树 + 任务点完成进度 | `course` |
@@ -58,50 +104,19 @@
  → list_materials(course="数字电路") → download_material(course="数字电路", data_id=..., save_dir="D:\\课件")
 ```
 
-## 安装
-
-```bash
-git clone https://github.com/DanMo661/xuexitong-cli.git
-cd xuexitong-cli
-pip install -r requirements.txt   # requests / pycryptodome / mcp / PySide6 / windows-toasts / pywin32
-```
-
-Python >= 3.10。也可以安装为命令（可选）：
-
-```bash
-pip install -e .     # 得到 xuexitong-mcp / xuexitong-cli / xxt / xuexitong-assistant 四个命令
-```
-
-> 装命令请用 `-e`（editable）。非 editable 的 `pip install .` 会把包复制进
-> `site-packages`，程序按包位置就找不到仓库根目录的 `config.json`，表现为
-> 「MCP 连得上、但每个工具都提示未提供凭据」。必须非 editable 安装时，
-> 用环境变量 `XXT_HOME` 指向放 `config.json` 的目录。
-
-## 凭据配置（三选一，优先级从高到低）
-
-1. **调用 `login` 工具时传入** `phone` / `password` 参数（注意：参数会进客户端对话历史，日常更推荐 2/3）
-2. **环境变量** `CHAOXING_PHONE` / `CHAOXING_PASSWORD`（推荐服务器场景，凭据不落盘）
-3. **`config.json`**（优先级：`XXT_HOME` 目录 → 仓库根目录 → 包目录 → 当前目录）。
-   MCP 进程由客户端拉起，工作目录不可控，**首选放在仓库根** 或用 `XXT_HOME`：
-
-```bash
-copy config.example.json config.json   # Linux: cp
-# 编辑 config.json 填入 phone / password
-```
-
 ## MCP 客户端配置
 
 `command` 必须是**装了依赖的那个 python** 的绝对路径（Windows 上别写裸 `python`，PATH 里可能指向 Microsoft Store 的占位程序）。三种写法任选其一：
 
 ```jsonc
 // 1. 源码直接运行（clone 后免安装，路径最不容易出错，首选）
-{ "command": "D:/Python/python.exe", "args": ["D:/path/to/xuexitong-cli/xuexitong_server.py"] }
+{ "command": "D:/Python/python.exe", "args": ["D:/path/to/assist/xuexitong_server.py"] }
 
 // 2. 模块方式运行（需要 cwd 指向仓库根；部分客户端不支持 cwd，能用 1 就别用 2）
-{ "command": "D:/Python/python.exe", "args": ["-m", "xuexitong_mcp"], "cwd": "D:/path/to/xuexitong-cli" }
+{ "command": "D:/Python/python.exe", "args": ["-m", "xuexitong_mcp"], "cwd": "D:/path/to/assist" }
 
 // 3. pip install -e . 之后用 venv 里命令的绝对路径（GUI 客户端不会激活 venv，裸命令名会找不到）
-{ "command": "D:/path/to/xuexitong-cli/.venv/Scripts/xuexitong-mcp.exe" }
+{ "command": "D:/path/to/assist/.venv/Scripts/xuexitong-mcp.exe" }
 // 用的是系统 Python 就换成 D:/Python/Scripts/xuexitong-mcp.exe
 ```
 
@@ -112,7 +127,7 @@ copy config.example.json config.json   # Linux: cp
   "mcpServers": {
     "xuexitong": {
       "command": "D:/Python/python.exe",
-      "args": ["D:/path/to/xuexitong-cli/xuexitong_server.py"],
+      "args": ["D:/path/to/assist/xuexitong_server.py"],
       "disabled": false
     }
   }
@@ -127,7 +142,7 @@ copy config.example.json config.json   # Linux: cp
 
 ```bat
 cd /d C:\    :: cmd 写法；PowerShell 用 cd C:\
-D:/Python/python.exe D:/path/to/xuexitong-cli/xuexitong_server.py
+D:/Python/python.exe D:/path/to/assist/xuexitong_server.py
 # 正常表现：没有任何输出、进程常驻；Ctrl+C 退出。确认没问题再回客户端点 Retry Connection
 ```
 
@@ -150,9 +165,11 @@ D:/Python/python.exe D:/path/to/xuexitong-cli/xuexitong_server.py
 # 首次：建虚拟环境装依赖（一条命令装齐，别手挑）
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-# 日常：双击 学习通小助手.bat，或
-.venv\Scripts\pythonw -m assistant.app
+# 日常可双击 学习通小助手.pyw，或在终端运行
+.\学习通小助手.bat
 ```
+
+双击 `学习通小助手.pyw` 可无终端启动。若 `.pyw` 文件关联到编辑器，可双击 `学习通小助手.bat`。批处理窗口可能短暂闪过，助手启动后就会关闭。从已有终端运行时，命令会立即返回，可以直接关闭终端。要结束助手，请右键系统托盘图标，选择「退出」。
 
 ### 它替你盯着什么
 
@@ -160,11 +177,26 @@ python -m venv .venv
 - **新增内容分级**：文件名/标题含 作业·HW·实验·报告·考试 → 高优（Toast 弹窗）；老师发的一般通知 → 中优；普通课件更新 → 低优只进时间线
 - **出分提醒**：作业从「待批阅」变「已完成」时弹 Toast 并附上「得分 X / 满分 Y」（自动拉详情页取分）；疑似被打回（已交→未交）也会提示
 - **考试看板**：新考试安排高优提醒；Today 页横幅倒计时（进行中变红色报结束时间）；考试页按 进行中→未考→已结束 排序，已结束带分数
-- **任务点完成度**：每门课还差几个任务点没刷（每天自动刷一次，可手动 ⟳）；网课这类不在课表里的课单独分组不漏掉；Today 概览条直接给缺口总数
+- **任务点完成度** 按课程显示剩余任务点，课表外的课程可用 `xxt tasks --all-courses` 查询
 - **DDL 渐进提醒**：截止前 3 天首次提及 → 1 天前提醒 → 4 小时前升级 → 1 小时前紧急，同一作业每个阶段只提醒一次；已完成/待批阅/手动忽略的作业永不打扰
 - **通知中心**：老师/学校通知落盘成列表（未读红点、点开看全文、本地已读）；巡检发现新通知按发件人分级弹
 - **人性化规则**：默认免打扰 23:00–07:30；正在上课时自动静默（下课补弹）；红色只留给紧急事项
 - **通知通道**：Windows 原生 Toast（进通知中心，**可点击直接跳到对应页面**；windows-toasts 优先、winotify 回退）+ 应用内时间线 + 可选邮件备份通道（SMTP 授权码，默认关）
+
+### 桌面组件模式
+
+双击 `学习通小助手.pyw` 或 `学习通小助手.bat`，右键托盘图标，勾选「桌面组件模式」。也可以进入「详情 → 设置 → 显示模式」，选择「桌面组件」后保存。首次使用默认显示悬浮窗，取消勾选即可切回。已运行的旧版需从托盘退出后重新启动。
+
+![Assist 桌面组件，使用模拟课表和待办](docs/assist-desktop.png)
+
+- 初次使用时，组件靠右偏上放置。鼠标移入后显示操作按钮。拖动时钟移动组件，拖动右下角斜线调整大小。缩放范围为 80% 到 140%，上限随屏幕可用区域调整。点减号折叠，点加号展开。双击托盘或按 `Alt+Shift+C` 显示或隐藏当前组件。
+- 点右上角的太阳图标打开「壁纸适配」。可以在 0% 到 100% 之间调整底色不透明度，文字和图标保持清晰。点「自动」恢复亮度适配，点「恢复右侧布局」重置位置和缩放。待办少于四条时列表会收短，展开任务后会按需增高。
+- 自动模式按 Windows 静态壁纸的「填充」布局估算组件所在区域的亮度，移动组件后立即更新，换壁纸后最迟在下一次分钟刷新时更新。只在本机内存中缓存一张最长边 240 像素的缩略图，不截屏、不上传图片。不同屏幕使用不同壁纸、平铺或动态壁纸时，建议手动调节底色。
+- 课程卡显示正在上课的课程或下一节课。当天课程结束后，它会查看明天的课表。点「24 小时内」筛选临近的待办，点条目展开时间和状态，点「详情」打开完整看板。
+- 读取失败时，底部提示数据不完整，可点「重试」刷新待办。保留的旧条目会标记「上次同步」。时钟和倒计时按分钟更新，网络请求沿用原巡检和手动刷新。
+- 点眼睛图标隐藏卡片中的课程、教室和任务明细。此开关只影响桌面组件，系统通知和详情窗仍按各自设置显示。显示模式、底色、位置、缩放、折叠和隐私偏好都保存在当前用户加密的 `settings.json` 中。
+
+桌面组件使用同一进程中的 Qt 无边框置底窗口，保留当前系统壁纸，无需 Wallpaper Engine 或本地 Web 服务。`Win+D` 的显示结果可能随 Windows 桌面环境变化，必要时可通过托盘恢复。
 
 ### 悬浮窗（FLstyle 工具类设计语言）
 
@@ -172,17 +204,17 @@ python -m venv .venv
 - **展开卡**（360×540，四标签页，白色 Stadium 分段器导航）：
   - **今天**：课程手风琴（进行中/同时段/已结束三态，点行展开老师·节次·周次）、今日概览卡、DDL 横幅、考试横幅、任务点缺口摘要
   - **课表**：周网格（时间轨当前节胶囊 + **当前时间红线**、连堂合并满铺色块、按住拖动翻周）
-  - **作业**：DDL 看板（紧迫度变色、过期沉底）；**右键作业卡 → 在学习通打开 / 不再提醒**（自动复制作业名）
+  - **待办** 按类型或 24 小时筛选。右键作业卡可在学习通打开或不再提醒
   - **动态**：巡检事件时间线（出分带分数、考试带时间）
-- **详情窗**（460×624，无框自绘标题栏：拖拽/置顶图钉/最小化/关闭）：动态 / 作业（悬停出「去交 ↗」「✕ 忽略」按钮，底部恢复入口）/ 考试+任务点 / 通知中心（全部·未读过滤）/ 设置（巡检间隔、免打扰、Toast、开机自启、**导出课表 .ics 到手机日历**、邮件）
+- **详情窗**（460×624，无框自绘标题栏：拖拽/置顶图钉/最小化/关闭）：动态 / 待办（悬停作业卡显示「去交 ↗」「✕ 忽略」按钮，底部恢复入口）/ 考试+任务点 / 通知中心（全部·未读过滤）/ 设置（巡检间隔、免打扰、Toast、开机自启、**导出课表 .ics 到手机日历**、邮件）
 - **单窗口在场**：小窗与详情窗同一时刻只显示一个——详情窗打开时小窗自动退场，关闭/最小化详情窗即回到小窗；详情窗位置记忆
 - **动效**：FLstyle 值渐变体系——开关窗淡入淡出、页切换交叉淡化、列表卡片错峰入场、分段器原位迁移、进度条宽度渐变（零位移）
 - **托盘常驻**：双击显隐小窗；右键菜单承载全部入口；单实例锁防双开（命名互斥量 + 具名管道双保险）；位置自动记忆
-- **开机自启**：设置页一键开关（HKCU Run 注册表直指 pythonw 无黑框，可在任务管理器启动页管理）
+- **开机自启** 可在设置页开启或关闭，优先使用同一个无终端启动脚本，也可以在任务管理器启动页管理。
 
 ![小窗-今天](docs/shot_t0.png)
 ![小窗-课表](docs/shot_t1.png)
-![小窗-作业](docs/shot_t2.png)
+![小窗待办（模拟数据）](docs/assist-widget.png)
 ![详情窗-动态时间线](docs/shot_d0.png)
 ![详情窗-考试与任务点](docs/shot_d2.png)
 
@@ -204,6 +236,8 @@ python -m venv .venv
 同一红线：不做签到/刷课/答题/提交。
 
 ```bash
+xxt configure                 # Windows 交互配置
+xxt tasks                     # 查看待办汇总和失败提示
 xxt status                    # 本机状态（缓存年龄/凭据/学期锚点，零网络；--probe 真探测）
 xxt today                     # 今天有什么课（含进行中/已结束状态）
 xxt next                      # 下一节课 + 人话倒计时（今天课上完自动找明天/下周，14 天范围）
@@ -234,22 +268,22 @@ xxt ics -o 课表.ics           # 全学期课表导出日历
 - **管道/重定向自动切 JSON**（对标 tamnd/bili-cli）：`xxt today | jq` 无需显式
   `--json`；`XXT_TABLE=1` 强制表格。颜色认 `NO_COLOR` / `FORCE_COLOR`
 - **退出码语义化**：0 成功 / 1 一般错误 / 2 未登录（argparse 用法错误
-  同样返回 2）/ 3 触发 9010 反爬 / 130 Ctrl+C——脚本与 agent 可精确分支
+  同样返回 2）/ 3 触发 9010 反爬 / 4 查询不完整 / 130 Ctrl+C——脚本与 agent 可精确分支
 - `--json` **全部查询命令支持**（含 whoami/courses/status）：输出 UTF-8
-  JSON，时间统一 `YYYY-MM-DD HH:MM` 字符串，无表格/进度条/颜色码
+  JSON，`tasks` 时间使用 ISO 8601，其他命令一般使用 `YYYY-MM-DD HH:MM` 字符串，无表格/进度条/颜色码
 - **下载 9010 反爬**：下载接口可能触发学习通人机验证（下载被 302 到
   antispider 页，报错会明确提示）。`xxt download` 在终端交互模式下会
   自动取验证码图存 `~\.xxt_captcha.png`、提示人工输入 4 位码后重试
   （程序不自动识码）；非交互场景按报错提示带 `--code 四位码` 重跑。
   注意验证码与取图会话绑定，跨进程重跑可能失效——最稳是在本机终端
   直接跑一次交互流程
-- 同课两班自动去重；表格按 CJK 显示宽度对齐，GBK 控制台自动切 UTF-8 输出
+- 待办按课程和班级去重；表格按 CJK 显示宽度对齐，GBK 控制台自动切 UTF-8 输出
 - 学期过滤规则与桌面助手一致：以课表缓存里的本学期课程为准，往年课
   默认不出现在 hw/exam/progress（`--all*` 参数可看全部）
 
 - 旧版 tkinter 悬浮窗仍保留（`python -m xuexitong_mcp.widget`），新功能一律进 `assistant/`
 - 运行期状态文件 `settings.json`（含 SMTP 授权码）、`store.json`（巡检基线）、`widget_geometry.json` 均已 gitignore，绝不入库；模板见 `settings.example.json`
-- 可选 PyInstaller 打包（`pyinstaller --onedir --windowed assistant/app.py`，排除 QtWebEngine 后约 128MB）：数据目录取 exe 所在目录（或设 `XXT_HOME` 环境变量重定向），把 `config.json` 放 exe 旁即可独立运行；打包形态下首次登录态适配仍在迭代，自用推荐 venv + bat 方式
+- 可选 PyInstaller 打包（`pyinstaller --onedir --windowed assistant/app.py`，排除 QtWebEngine 后约 128MB）：数据目录取 exe 所在目录（或设 `XXT_HOME` 环境变量重定向），在同一 Windows 用户下用 `xxt configure` 配置相同数据目录；打包形态下首次登录态适配仍在迭代，自用推荐 venv + bat 方式
 
 ## 旧版 tkinter 悬浮窗（v1，兼容保留）
 
@@ -267,14 +301,14 @@ python -m xuexitong_mcp.widget       # 或 pip install -e . 后运行 xuexitong-
 ## 会话与安全设计
 
 - `config.json`（凭据）与 `session_cookies.json`（登录态）均在 `.gitignore` 中排除，**绝不入库**。
-- cookie 持久化跨进程复用，失效自动重登；登录态探测结果缓存 5 分钟，减少每工具一次的探测请求。
+- Windows 加密保存会话，失效自动重登；登录态探测结果缓存 5 分钟，减少每工具一次的探测请求。
 - 网络层带指数退避重试（429/502/503/504）；下载走流式写盘，大文件不占内存；服务器文件名经安全化处理（防路径穿越）。
 
 ## 注意事项
 
 - **风控**：学习通对高频请求有风控。本工具不主动加请求间隔（由 MCP 客户端调用频率天然决定），请不要用它做批量爬取、定时轮询间隔过短等操作。账号是自己的，封了别哭。
 - **只读声明**：所有工具均为 GET/查询语义，不提交任何表单。自动签到/刷课/答题类需求请绕行。
-- **cookie 失效**：会自动重登；若密码改了记得更新 config.json。
+- **cookie 失效**：会自动重登；若密码改了请重新运行 `xxt configure` 或更新环境变量。
 - **课程匹配**：`course` 参数为课名模糊关键词（如 "数字电路"），多门课命中时取第一个匹配，建议先 `list_courses` 确认课名。
 
 ## 技术原理（逆向备忘）
@@ -383,14 +417,21 @@ base 页：姓名（`aria-label="账号：X"`）、学校（`#siteName` title）
 ```
 xuexitong_mcp/
 ├── client.py    # 接口层：会话 / 登录 / 重试 / 页面解析（返回结构化数据）
+├── storage.py   # Windows DPAPI 和旧数据迁移
+├── tasks.py     # 待办、紧急程度和失败报告
+├── activities.py # 课堂活动和任务包只读解析
+├── cli.py       # xxt 命令行
 ├── server.py    # MCP 工具层：结构化数据 → 可读文本
 ├── widget.py    # 桌面悬浮窗（可选，tkinter 标准库，零新增依赖）
 └── __main__.py  # python -m xuexitong_mcp 入口
 xuexitong_server.py  # 兼容旧配置的直接运行入口
-学习通小助手.bat    # Windows 双击启动桌面小助手（pythonw，无控制台）
-tests/              # 纯逻辑单测（零依赖：python tests/run_tests.py 会串跑
+assistant/          # PySide6 常驻助手、课表和待办快照、悬浮窗与桌面组件
+学习通小助手.pyw    # Windows 双击启动，无控制台
+学习通小助手.bat    # 兼容批处理入口，调用同名 .pyw 后退出
+tests/              # 依赖安装后用 python tests/run_tests.py 运行离线测试
                     #   run_tests.py(协议) + test_assistant.py(助手/CLI) +
-                    #   test_weekgrid.py(课表网格)，也各自兼容 pytest）
+                    #   test_weekgrid.py(课表网格) + test_tasks.py(加密和待办)
+                    #   + test_desktop.py(桌面视图和 Qt 离屏交互)
 pyproject.toml      # pip install -e . 打包配置（xuexitong-mcp / xuexitong-cli / xxt / xuexitong-assistant 四个命令）
 ```
 

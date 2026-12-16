@@ -1,0 +1,494 @@
+"""加密迁移、只读待办和重试的离线回归测试，不读取真实账号。"""
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from assistant.snapshot import task_view
+from assistant.store import Store
+from assistant.watcher import Watcher
+from xuexitong_mcp import cli, storage
+from xuexitong_mcp.activities import read_activities
+from xuexitong_mcp.client import AuthResult, ChaoxingClient, parse_school_fid
+from xuexitong_mcp.tasks import (
+    fetch_board,
+    issue,
+    read_courses,
+    read_exams,
+    selected_courses,
+    task_board,
+)
+
+NOW = datetime(2026, 12, 15, 13, 0)
+A = {"name": "网络", "courseid": "10", "clazzid": "1", "cpi": "11"}
+B = dict(A, clazzid="2")
+
+
+class TemporaryHome(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        env = patch.dict(
+            os.environ, {"XXT_HOME": str(self.home), "CHAOXING_PHONE": "", "CHAOXING_PASSWORD": ""}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.path = self.home / "store.json"
+
+
+@unittest.skipUnless(storage.WINDOWS, "Windows DPAPI")
+class PrivateFiles(TemporaryHome):
+    def test_account_session_settings_and_store_migrate(self):
+        from assistant.ui import detail
+
+        data = {
+            "config.json": {"phone": 123456, "password": "fictional-pass"},
+            "session_cookies.json": {"demo": "fictional-value"},
+            "settings.json": {"smtp_pass": "fictional-mail"},
+            "store.json": {"schedule_cache": {"lessons": [{"name": "fictional-lesson"}]}},
+        }
+        for name, obj in data.items():
+            (self.home / name).write_text(json.dumps(obj), encoding="utf-8")
+        client = ChaoxingClient()
+        self.assertEqual(client._load_credentials(), ("123456", "fictional-pass"))
+        self.assertEqual(client.session.cookies.get("demo"), "fictional-value")
+        with patch.object(detail, "SETTINGS_FILE", self.home / "settings.json"):
+            self.assertEqual(detail.load_settings()["smtp_pass"], "fictional-mail")
+            detail.save_settings(data["settings.json"])
+        self.assertEqual(cli._cached_schedule(), data["store.json"]["schedule_cache"])
+        for name, obj in data.items():
+            file = self.home / name
+            raw = file.read_text(encoding="utf-8")
+            self.assertTrue(json.loads(raw)["protected"])
+            self.assertNotIn("fictional-", raw)
+            self.assertEqual(storage.read_private(file), obj)
+        client._save_cookies()
+        self.assertEqual(ChaoxingClient().session.cookies.get("demo"), "fictional-value")
+        self.assertNotIn(b"fictional-", (self.home / "session_cookies.json").read_bytes())
+
+    def test_migration_failure_does_not_overwrite(self):
+        original = b'{"demo": "fictional"}'
+        for func in ("_protect", "_unprotect"):
+            self.path.write_bytes(original)
+            with patch.object(storage, func, side_effect=OSError("fictional")):
+                with self.assertRaises(storage.StorageError) as cm:
+                    storage.read_private(self.path)
+                self.assertNotIn("fictional", str(cm.exception))
+                self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.home.glob("*.tmp")), [])
+
+    def test_corrupt_cross_user_and_failed_replace(self):
+        storage.write_private(self.path, {"counter": 1})
+        original = self.path.read_bytes()
+        with (
+            patch.object(storage, "_unprotect", side_effect=OSError()),
+            self.assertRaises(storage.StorageError),
+        ):
+            Store(self.path)
+        with patch.object(os, "replace", side_effect=OSError()), self.assertRaises(OSError):
+            storage.write_private(self.path, {"counter": 2})
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.home.glob("*.tmp")), [])
+        bad = b'{"protected": true, "data": "bad"}'
+        self.path.write_bytes(bad)
+        with self.assertRaises(storage.StorageError):
+            Store(self.path)
+        self.assertEqual(self.path.read_bytes(), bad)
+
+    def test_configure_is_local_and_no_plaintext(self):
+        out = io.StringIO()
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="12345"),
+            patch("getpass.getpass", return_value="fictional-pass"),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(cli.cmd_configure(None), 0)
+        self.assertNotIn("fictional-pass", out.getvalue())
+        self.assertNotIn(b"fictional-pass", (self.home / "config.json").read_bytes())
+        self.assertEqual(ChaoxingClient()._load_credentials(), ("12345", "fictional-pass"))
+
+    def test_settings_do_not_return_saved_smtp_secret_to_qml(self):
+        from assistant.ui.detail_bridge import DetailBridge
+
+        save = Mock(return_value=(True, "已保存"))
+        bridge = DetailBridge(settings={"smtp_pass": "fictional-mail"}, save_cb=save)
+        self.assertNotIn("smtp_pass", bridge.settings)
+        self.assertTrue(bridge.settings["smtp_configured"])
+        bridge.saveSettings({"smtp_pass": None})
+        self.assertEqual(save.call_args.args[0]["smtp_pass"], "fictional-mail")
+        bridge.saveSettings({"smtp_pass": ""})
+        self.assertFalse(bridge.settings["smtp_configured"])
+
+    def test_status_migrates_and_refuses_unrecognized_config(self):
+        path = self.home / "config.json"
+        original = b'{"unrelated":true}'
+        path.write_bytes(original)
+        with self.assertRaises(storage.StorageError):
+            storage.read_private(path)
+        self.assertEqual(original, path.read_bytes())
+        path.write_text('{"phone":"12345", "password":"fictional-pass"}', encoding="utf8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["status", "--json"]), 0)
+        self.assertTrue(json.loads(out.getvalue())["config"])
+        self.assertNotIn("fictional-pass", out.getvalue())
+        self.assertNotIn(b"fictional-pass", path.read_bytes())
+
+
+class FakeClient(ChaoxingClient):
+    def __init__(self):
+        super().__init__()
+        self.fail = False
+        self.refreshed = False
+        self.logged_in = True
+        self.calls = []
+
+    def ensure_login(self, force=False):
+        return AuthResult(self.logged_in, "模拟登录")
+
+    def get(self, *args, **kwargs):
+        raise TimeoutError("do-not-include-in-report")
+
+    def fetch_schedule_full(self, refresh=False):
+        return {"lessons": [{"name": A["name"]}]}
+
+    def fetch_notices(self, limit=30):
+        return []
+
+    def fetch_materials_recursive(self, *args, **kwargs):
+        return []
+
+    def fetch_courses(self, refresh=False):
+        self.refreshed = refresh
+        return [A, B]
+
+    def fetch_homework(self, c, refresh=False):
+        self.calls.append((c["clazzid"], refresh))
+        if self.fail and c == B:
+            raise TimeoutError("do-not-include-in-report")
+        return {
+            "items": [
+                {"title": "题一", "status": "未提交", "url": ""},
+                {"title": "题二", "status": "待批阅", "url": ""},
+            ]
+        }
+
+    def fetch_activity_list(self, c, source):
+        if c == A:
+            return {"data": []}
+        if source == "课堂活动":
+            if self.fail:
+                raise TimeoutError("do-not-include-in-report")
+            return {
+                "data": {
+                    "activeList": [
+                        {"name": "课堂讨论", "id": 9, "status": 1},
+                        {"name": "旧活动", "id": 5, "status": 2},
+                    ]
+                }
+            }
+        return {
+            "data": {
+                "taskList": [
+                    {"id": "9", "name": "任务甲", "planCount": 4, "planFinishCount": 2},
+                    {"id": "10", "name": "任务乙", "taskStudyProgress": 1},
+                ]
+            }
+        }
+
+    def fetch_exams(self):
+        if self.fail:
+            raise TimeoutError("do-not-include-in-report")
+        return [
+            ["", "期末", "2026-12-16 10:00 至 2026-12-16 12:00", "120", "未开始", "未交", "---", ""]
+        ]
+
+    def fetch_chapters(self, c, with_nodes=False):
+        if self.fail and c == B:
+            raise ValueError("do-not-include-in-report")
+        return {"progress": (2, 3) if c == B else (3, 3)}
+
+
+class TaskTests(TemporaryHome):
+    def test_other_platforms_never_persist_new_credentials(self):
+        with patch.object(storage, "WINDOWS", False):
+            for name in ("config.json", "session_cookies.json", "settings.json"):
+                with self.assertRaises(storage.StorageError):
+                    storage.write_private(self.home / name, {"smtp_pass": "fictional"})
+                self.assertFalse((self.home / name).exists())
+            storage.write_private(self.path, {"version": 1})
+            self.assertEqual(storage.read_private(self.path), {"version": 1})
+
+    def test_board_order_duplicates_24h_boundary_and_unknown(self):
+        hw = [
+            {"course": "网络", "title": title, "deadline_dt": due}
+            for title, due in [
+                ("逾期", NOW - timedelta(seconds=1)),
+                ("限时", NOW + timedelta(days=1)),
+                ("限时", NOW + timedelta(days=1)),
+                ("无截止", None),
+                ("稍后", NOW + timedelta(days=1, seconds=1)),
+            ]
+        ]
+        exams = [
+            {"name": "进行中", "start": NOW - timedelta(hours=1), "end": NOW + timedelta(hours=1)},
+            {"name": "已答", "start": NOW, "end": NOW + timedelta(hours=2), "answer": "已交"},
+        ]
+        b = task_board(hw, exams, [], [], NOW)
+        self.assertEqual(
+            [r["title"] for r in b["items"]], ["进行中", "限时", "稍后", "无截止", "逾期"]
+        )
+        self.assertEqual(b["urgent"], 2)
+        self.assertTrue(b["complete"])
+
+    def test_partial_and_retry(self):
+        client = FakeClient()
+        watcher = Watcher(client, Store(self.path))
+        with patch("assistant.watcher.time.sleep"):
+            watcher.refresh_tasks()
+            self.assertTrue(client.refreshed)
+            self.assertEqual(client.calls, [("1", True), ("2", True)])
+            self.assertTrue(task_view(watcher.store, NOW)["complete"])
+            client.fail = True
+            watcher.refresh_tasks()
+            watcher.store.save()
+            view = task_view(Store(self.path), NOW)
+            self.assertFalse(view["complete"])
+            self.assertIn("班级 2", view["warning"])
+            self.assertNotIn("do-not-include", str(view))
+            self.assertEqual(view["counts"], {"作业": 2, "考试": 1, "活动": 2, "任务点": 1})
+            self.assertEqual(
+                sorted(r["title"] for r in view["items"] if r["stale"]),
+                sorted(["题一", "期末", "课堂讨论", "还剩 1 个任务点"]),
+            )
+            self.assertEqual(len(watcher.fresh_deadlines), 1)
+            client.fail = False
+            watcher.refresh_tasks()
+            recovered = task_view(watcher.store, NOW)
+            self.assertTrue(recovered["complete"])
+            self.assertFalse(any(r["stale"] for r in recovered["items"]))
+            watcher.store.ignore_hw("网络", "题一")
+            self.assertEqual(task_view(watcher.store, NOW)["counts"]["作业"], 0)
+
+    def test_failed_login_and_empty_courses(self):
+        client = FakeClient()
+        watcher = Watcher(client, Store(self.path))
+        self.assertFalse(task_view(watcher.store, NOW)["complete"])
+        client.logged_in = False
+        watcher.scan_once()
+        self.assertIn("登录", task_view(watcher.store, NOW)["warning"])
+        client.fetch_courses = list
+        self.assertIn("课程列表", fetch_board(client)["warning"])
+
+    def test_complete_empty_invalid_rows_and_cancel(self):
+        store = Store(self.path)
+        store.set_deadlines([{"course": "网络", "title": "旧作业"}])
+        store.set_deadlines([], [issue("作业", A)])
+        self.assertTrue(store.get_deadlines()[0]["stale"])
+        store.set_deadlines([])
+        store.set_exams([])
+        store.set_progress([])
+        store.set_activities([], [])
+        view = task_view(store, NOW)
+        self.assertTrue(view["complete"])
+        self.assertEqual(view["items"], [])
+        client = FakeClient()
+        client.fetch_activity_list = lambda c, s: (
+            {"data": [None, {"id": 1, "name": "讨论", "status": 1}]}
+            if s == "课堂活动"
+            else {"success": False}
+        )
+        rows, issues = read_activities(client, [A])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(issues), 2)
+        with self.assertRaises(InterruptedError):
+            read_activities(client, [A], lambda: True)
+
+    def test_detail_failure_and_empty_course_list_warning(self):
+        client = FakeClient()
+        client.fetch_homework = lambda c: {
+            "items": [{"status": "未交", "title": "待交", "url": "https://example.invalid"}]
+        }
+        board = fetch_board(client)
+        self.assertEqual(board["counts"]["作业"], 2)
+        self.assertIn("作业详情", board["warning"])
+        self.assertNotIn("do-not-include", str(board))
+        self.assertNotIn("example.invalid", str(board))
+
+    def test_school_id_from_base_page_and_course_query(self):
+        for page in ('var fid="123";', "var fid = '123'", 'const fid = 123;',
+                     '{"fid": "123"}', '{"fid":123,"other":4}'):
+            with self.subTest(page=page):
+                self.assertEqual(parse_school_fid(page), "123")
+        self.assertEqual(parse_school_fid('var siteFid=12; var fid="34a"; ?fid=56'), "")
+        client = ChaoxingClient()
+        client._base_html = '<script>var fid="123";</script>'
+        response = Mock()
+        response.text = ('<a href="stucoursemiddle?courseid=10&clazzid=1&cpi=11">'
+                         '<span class="course-name" title="网络"></span></a>')
+        client.get = Mock(return_value=response)
+        courses, problems = read_courses(client)
+        self.assertEqual(problems, [])
+        self.assertEqual([c["name"] for c in courses], ["网络"])
+        self.assertEqual(client.get.call_args.kwargs["params"]["courseFid"], "123")
+
+    def test_term_classes_override_same_name_and_keep_unidentified_lessons(self):
+        old = dict(A, courseid="20", clazzid="3")
+        other = dict(A, courseid="30", clazzid="4", name="英语（上）")
+        lessons = [{"name": "网络", "courseId": 10, "classId": 1}, {"name": "网络"},
+                   {"name": "英语", "courseId": ""}]
+        self.assertEqual(selected_courses([A, B, old, other], lessons=lessons), [A, other])
+        self.assertEqual(selected_courses([A, B, old], lessons=[{"courseId": 10}]), [A, B])
+        store = Store(self.path)
+        client = FakeClient()
+        client.fetch_schedule_full = Mock(return_value={"lessons": lessons})
+        watcher = Watcher(client, store)
+        with patch("assistant.watcher.time.sleep"):
+            watcher.scan_once()
+            watcher.refresh_tasks()
+        self.assertEqual(client.calls, [("1", False), ("1", True)])
+        self.assertEqual([r["key"] for r in store.get_progress()], ["10|1"])
+        self.assertEqual(task_view(store, NOW)["counts"]["作业"], 1)
+        self.assertEqual(store.get_activities(), [])
+
+    def test_keyboard_and_click_are_one_card_and_invalid_cards_stay_separate(self):
+        client = ChaoxingClient()
+        client.fetch_course_page = Mock(return_value='<input id="workEnc" value="demo">')
+        response = Mock()
+        client.get = Mock(return_value=response)
+        response.text = ('<li onclick="goTask(this);" data="#correct" '
+                         'onkeydown="if(event.keyCode == 13){goTask(this);}">'
+                         '<p class="overHidden2 fl">例题</p><p class="status fl">未交</p></li>')
+        result = client.fetch_homework(A)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertFalse(result.get("partial"))
+        response.text = '<li onclick="goTask(this);" data="#wrong"></li>' + response.text
+        result = client.fetch_homework(A, refresh=True)
+        self.assertTrue(result["partial"])
+        self.assertEqual([item["url"] for item in result["items"]], ["#correct"])
+
+    def test_real_parsers_distinguish_empty_malformed_and_partial(self):
+        client = ChaoxingClient()
+        response = Mock()
+        client.get = Mock(return_value=response)
+        client.fetch_course_page = Mock(return_value='<input id="workEnc" value="demo">')
+        response.text = "<div>暂无作业</div>"
+        self.assertEqual(client.fetch_homework(A)["items"], [])
+        response.text = "<p>暂无考试</p>"
+        self.assertEqual(read_exams(client), ([], []))
+        response.text = "<div>暂无符合条件的考试</div>"
+        self.assertEqual(read_exams(client), ([], []))
+        response.text = '<script>var empty="暂无符合条件的考试";</script><p>出错</p>'
+        self.assertTrue(read_exams(client)[1])
+        response.text = "<html>请登录</html>"
+        with self.assertRaises(ValueError):
+            client.fetch_homework(A, refresh=True)
+        self.assertTrue(read_exams(client)[1])
+        response.text = '<th>考试名称</th><tr class="newClass"><td>新格式</td></tr>'
+        self.assertTrue(read_exams(client)[1])
+        response.text = (
+            '<li onclick="goTask(this);" data="#"><p class="overHidden2 fl">'
+            '例题</p><p class="status fl">未交</p></li>'
+            '<li onclick="goTask(this);">无法识别</li>'
+        )
+        problems = []
+        hw = client.fetch_deadline_overview(courses=[A], refresh=True, issues=problems)
+        self.assertEqual([r["title"] for r in hw], ["例题"])
+        self.assertEqual(problems[0]["source"], "作业")
+        response.text = '<tr class="dataTr"><td>不完整</td></tr>'
+        self.assertTrue(read_exams(client)[1])
+
+    def test_detail_failure_preserves_previous_time_only_in_cache(self):
+        store = Store(self.path)
+        entry = {"key": "10|1", "course": A["name"], "title": "习题", "url": ""}
+        store.set_deadlines([dict(entry, deadline_dt=NOW)])
+        fresh = [dict(entry, deadline_dt=None, detail_error=True)]
+        store.set_deadlines(fresh, [issue("作业详情", A)])
+        self.assertIsNone(fresh[0]["deadline_dt"])
+        self.assertTrue(store.get_deadlines()[0]["stale"])
+        self.assertEqual(store.get_deadlines()[0]["deadline_iso"], NOW.isoformat())
+        store.set_deadlines([entry])
+        self.assertFalse(store.get_deadlines()[0].get("stale"))
+        self.assertIsNone(store.get_deadlines()[0]["deadline_iso"])
+
+    def test_course_failure_does_not_hide_exam_rows(self):
+        client = FakeClient()
+        client.fetch_courses = Mock(side_effect=TimeoutError("do-not-include-in-report"))
+        with patch(
+            "xuexitong_mcp.tasks.task_board", wraps=lambda *a, **kw: task_board(*a, now=NOW, **kw)
+        ):
+            result = fetch_board(client)
+        self.assertEqual(result["counts"]["考试"], 1)
+        self.assertEqual(result["issues"], [issue("课程列表")])
+        self.assertNotIn("do-not-include", str(result))
+
+    def test_scan_once_reuses_failed_and_successful_lists(self):
+        store = Store(self.path)
+        client = FakeClient()
+        watcher = Watcher(client, store)
+        with patch("assistant.watcher.time.sleep"):
+            watcher.scan_once(full=True)
+            self.assertEqual(client.calls, [("1", False), ("2", False)])
+            self.assertTrue(task_view(store, NOW)["complete"])
+            client.calls.clear()
+            client.fail = True
+            with patch.object(client, "fetch_schedule_full", side_effect=TimeoutError()):
+                watcher.scan_once()
+            self.assertEqual(client.calls, [("1", False), ("2", False)])
+            self.assertIn("已用上次课表", task_view(store, NOW)["warning"])
+            client.fail = False
+            watcher.refresh_tasks()
+            self.assertTrue(task_view(store, NOW)["complete"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 桌面")
+    def test_scan_worker_refresh_signals_without_network(self):
+        from assistant.app import ScanWorker
+
+        store = Store(self.path)
+        client = FakeClient()
+        worker = ScanWorker(client, store, Mock(), {"email_enabled": False})
+        ready, scanning = [], []
+        worker.hw_ready.connect(lambda: ready.append(True))
+        worker.scan_state.connect(scanning.append)
+        with patch("assistant.watcher.time.sleep"):
+            worker.do_scan(True)
+            self.assertEqual(scanning, [True, False])
+            self.assertTrue(task_view(Store(self.path), NOW)["complete"])
+            client.fail = True
+            worker.hw_request.emit()
+            self.assertFalse(task_view(Store(self.path), NOW)["complete"])
+            client.fail = False
+            worker.hw_request.emit()
+            self.assertEqual(ready, [True, True])
+            self.assertTrue(task_view(Store(self.path), NOW)["complete"])
+
+    def test_cli_and_mcp_partial(self):
+        from xuexitong_mcp import server
+
+        client = FakeClient()
+        self.assertIsNone(cli.build_parser().parse_args(["hw"]).course)
+        client.fail = True
+        out = io.StringIO()
+        with patch.object(cli, "_client", return_value=client), contextlib.redirect_stdout(out):
+            args = cli.build_parser().parse_args(["tasks", "--json", "--all-courses"])
+            self.assertEqual(cli.cmd_tasks(args), 4)
+        report = json.loads(out.getvalue())
+        self.assertFalse(report["complete"])
+        self.assertIn("班级 2", report["warning"])
+        with patch.object(server, "_client", return_value=client):
+            self.assertIn("读取不完整", server.get_task_overview())
+            self.assertIn("读取不完整", server.get_homework_deadlines())
+
+
+if __name__ == "__main__":
+    unittest.main()

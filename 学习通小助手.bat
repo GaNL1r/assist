@@ -1,11 +1,9 @@
 @echo off
-chcp 65001 >nul
-cd /d "%~dp0"
-if exist ".venv\Scripts\pythonw.exe" (
-    start "" ".venv\Scripts\pythonw.exe" -m assistant.app
-    exit /b 0
+setlocal
+set "ASSIST_PY=%~dp0.venv\Scripts\python.exe"
+if not exist "%ASSIST_PY%" (
+    echo [Assist] Missing .venv. See README.md for installation instructions. 1>&2
+    exit /b 1
 )
-echo [Xuexitong] .venv not found. Setup:
-echo   python -m venv .venv
-echo   .venv\Scripts\pip install -r requirements.txt
-pause
+"%ASSIST_PY%" -I -S "%~dpn0.pyw"
+exit /b %errorlevel%

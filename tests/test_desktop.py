@@ -1,0 +1,447 @@
+"""桌面组件的离线回归。Qt 测试只用临时目录，不注册热键、托盘或网络巡检。"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from assistant.desktop import desktop_view
+from assistant.snapshot import build_snapshot, task_view
+from assistant.store import Store
+from xuexitong_mcp.tasks import issue
+
+NOW = datetime(2026, 9, 6, 18, 0)  # 周日，明天为第二教学周
+
+
+def populate(store):
+    store.set_schedule({
+        "curriculum": {"firstWeekDate": 1788105600000, "maxWeek": 16,
+                       "lessonTimeConfigArray": ["8:00-8:50", "9:00-9:50"]},
+        "lessons": [
+            {"name": "上周一的课", "weeks": "1", "dayOfWeek": 1, "beginNumber": 1},
+            {"name": "操作系统", "weeks": "2", "dayOfWeek": 1, "beginNumber": 2,
+             "location": "B302", "teacherName": "不展示教师"},
+        ],
+    })
+    store.set_deadlines([{"course": "操作系统", "key": "11|22", "title": "调度实验",
+                          "deadline_dt": NOW + timedelta(hours=24), "url": "private-link"}])
+    store.set_exams([{"name": "期末考试", "course": "数据结构", "start": NOW + timedelta(hours=2)}])
+    store.set_activities([{"course": "交互设计", "title": "小组作业", "key": "12|23", "id": "5",
+                           "status": "已完成 1/3", "source": "任务包"}], [])
+    store.set_progress([{"course": "计算机网络", "done": 3, "total": 8}])
+
+
+class DesktopViewTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = Store(str(Path(directory.name) / "store.json"))
+
+    def view(self, now=NOW, private=False):
+        snap = build_snapshot(None, self.store, now, refresh=False)
+        return desktop_view(snap, task_view(self.store, now), self.store.get_schedule(),
+                            now=now, private=private)
+
+    def test_schedule_crosses_week_and_day(self):
+        populate(self.store)
+        lesson = self.view()["lesson"]
+        self.assertEqual(lesson["name"], "操作系统")
+        self.assertIn("明天 09:00", lesson["detail"])
+        self.assertIn("今天 09:00", self.view(NOW + timedelta(hours=14))["lesson"]["detail"])
+        self.assertEqual(self.view(NOW + timedelta(hours=15))["lesson"]["label"], "正在上课")
+        self.assertEqual(self.view(NOW + timedelta(hours=16))["lesson"]["name"], "今天的课已结束")
+
+    def test_initial_empty_and_failed_are_distinct(self):
+        initial = self.view()
+        self.assertFalse(initial["complete"])
+        self.assertIn("尚未同步", initial["warning"])
+        self.assertIn("尚未同步", initial["lesson"]["name"])
+        populate(self.store)
+        self.store.set_deadlines([], [issue("作业", {"name": "操作系统", "courseid": 11, "clazzid": 22})])
+        failed = self.view()
+        self.assertFalse(failed["complete"])
+        self.assertTrue(any(row["stale"] for row in failed["items"]))
+        self.assertIn("读取不完整", failed["warning"])
+        self.store.set_deadlines([])
+        self.store.set_activities([], [])
+        self.store.set_progress([])
+        self.store.set_exams([])
+        self.assertTrue(self.view()["complete"])
+        self.assertEqual(self.view()["items"], [])
+
+    def test_summary_filter_and_private_projection(self):
+        populate(self.store)
+        data = self.view()
+        self.assertEqual((data["total"], data["urgent"]), (4, 2))
+        self.assertEqual([r["kind"] for r in data["items"] if r["urgent"]], ["考试", "作业"])
+        self.assertNotRegex(json.dumps(data, ensure_ascii=False), "private-link|11[|]22|不展示教师")
+        private = self.view(private=True)
+        self.assertEqual((private["total"], private["urgent"]), (4, 2))
+        self.assertNotRegex(json.dumps(private, ensure_ascii=False), "操作系统|B302|考试|实验|private-link")
+        self.assertEqual(private["items"], [])
+        self.store.ignore_hw("操作系统", "调度实验", "private-link")
+        self.assertEqual(self.view()["urgent"], 1)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows 桌面助手")
+class LauncherTests(unittest.TestCase):
+    def test_batch_returns_while_windowless_child_runs(self):
+        import shutil
+        import subprocess
+        import time
+        import venv
+
+        source = Path(__file__).resolve().parents[1]
+        directory = tempfile.TemporaryDirectory()
+        try:
+            temp = directory.name
+            root = Path(temp) / "有空格的 Assist"
+            venv.EnvBuilder(with_pip=False).create(root / ".venv")
+            for ext in ("bat", "pyw"):
+                shutil.copyfile(source / f"学习通小助手.{ext}", root / f"学习通小助手.{ext}")
+            # 模拟应用等待启动器返回，不启动 Qt、托盘、网络或真实账户。
+            package = root / "assistant"
+            package.mkdir()
+            (package / "__init__.py").touch()
+            (package / "app.py").write_text(
+                "import ctypes, pathlib, time\n"
+                "wnd = ctypes.windll.kernel32.GetConsoleWindow()\n"
+                "visible = ctypes.windll.user32.IsWindowVisible(wnd)\n"
+                "import os\n"
+                "root = pathlib.Path.cwd()\n"
+                "os.chdir(root.parent.parent)\n"
+                "for _ in range(500):\n"
+                "    if (root / 'returned').exists():\n"
+                "        (root / ('visible' if visible else 'windowless')).touch()\n"
+                "        break\n"
+                "    time.sleep(0.02)\n", encoding="utf-8")
+            subprocess.run([os.environ["COMSPEC"], "/d", "/c", str(root / "学习通小助手.bat")],
+                           cwd=temp, check=True, timeout=5, capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+            (root / "returned").touch()
+            for _ in range(250):
+                if (root / "windowless").exists() or (root / "visible").exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue((root / "windowless").exists())
+        finally:
+            # 写出结果时 venv 跳板可能尚未退出，Windows 仍锁着临时 python.exe。
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    directory.cleanup()
+                    break
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+
+    def test_autostart_uses_same_launcher_without_touching_registry(self):
+        from assistant.ui import detail
+
+        with patch.object(detail, "winreg") as registry:
+            detail.set_autostart(True)
+            command = registry.SetValueEx.call_args.args[-1]
+            self.assertNotIn(r".venv\Scripts\pythonw.exe", command)
+            self.assertTrue(command.endswith(('学习通小助手.pyw"', '学习通小助手.bat"')))
+            registry.QueryValueEx.return_value = (command, registry.REG_SZ)
+            self.assertIs(detail.autostart_enabled(), True)
+            detail.set_autostart(False)
+            registry.DeleteValue.assert_called_once()
+            registry.QueryValueEx.side_effect = FileNotFoundError
+            self.assertIs(detail.autostart_enabled(), False)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows 桌面助手")
+class WallpaperTests(unittest.TestCase):
+    def test_fill_crop_uses_panel_region_and_ignores_small_highlights(self):
+        from PySide6.QtCore import QRect, QSize
+        from PySide6.QtGui import QImage
+
+        from assistant.ui.wallpaper import FALLBACK_SHADE, region_shade
+
+        # 2:1 图在方屏上居中裁切，左、右边界各有 50 像素不显示。
+        image = QImage(200, 100, QImage.Format_RGB32)
+        image.fill(0xFFFFFF)
+        for y in range(100):
+            for x in range(50, 100):
+                image.setPixel(x, y, 0x252527)
+        image.setPixel(63, 40, 0xFFFFFF)
+        size = QSize(1000, 1000)
+        self.assertLess(region_shade(image, size, QRect(0, 0, 500, 1000)), 20)
+        self.assertGreater(region_shade(image, size, QRect(500, 0, 500, 1000)), 75)
+        self.assertEqual(region_shade(QImage(), size, QRect(0, 0, 30, 30)), FALLBACK_SHADE)
+
+    def test_static_background_cache_and_manual_fallback(self):
+        from PySide6.QtCore import QRect, QSize
+        from PySide6.QtGui import QImage
+
+        from assistant.ui import wallpaper
+
+        self.addCleanup(wallpaper.thumbnail.cache_clear)
+        panel = QRect(0, 0, 400, 600)
+        size = QSize(1920, 1080)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(wallpaper, "QGuiApplication") as gui, \
+                patch("win32gui.SystemParametersInfo") as current:
+            gui.platformName.return_value = "windows"
+            path = Path(folder) / "静态图.png"
+            image = QImage(1600, 900, QImage.Format_RGB32)
+            image.fill(0xEEEEEE)
+            self.assertTrue(image.save(str(path)))
+            current.return_value = str(path)
+            shade = wallpaper.wallpaper_shade(size, panel)
+            self.assertGreater(shade, 70)
+            with patch.object(wallpaper, "QImageReader", side_effect=AssertionError("重复解码")):
+                self.assertEqual(wallpaper.wallpaper_shade(size, panel), shade)
+                current.return_value = r"\\server\share\picture.png"
+                self.assertEqual(wallpaper.wallpaper_shade(size, panel), wallpaper.FALLBACK_SHADE)
+            path.write_bytes(b"invalid")
+            os.utime(path, (1, 1))
+            current.return_value = str(path)
+            self.assertEqual(wallpaper.wallpaper_shade(size, panel), wallpaper.FALLBACK_SHADE)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows 桌面助手")
+class DesktopWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        stack = ExitStack()
+        cls.addClassCleanup(stack.close)
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(os.environ, XXT_HOME=str(home), QT_QPA_PLATFORM="offscreen",
+                                      QT_QUICK_BACKEND="software"))
+        from PySide6.QtCore import QEvent
+
+        from assistant import app, ui
+        stack.enter_context(patch.object(app, "ROOT", home))
+        stack.enter_context(patch.object(ui.detail, "SETTINGS_FILE", str(home / "settings.json")))
+        stack.enter_context(patch.object(ui.detail, "set_autostart"))
+        stack.enter_context(patch.object(app, "ChaoxingClient"))
+        stack.enter_context(patch.object(app, "Notifier"))
+        stack.enter_context(patch.object(app.App, "_register_hotkey"))
+        stack.enter_context(patch.object(app.QSystemTrayIcon, "show"))
+        stack.enter_context(patch.object(app.QSystemTrayIcon, "showMessage"))
+        cls.app = app.App(startup_scan=False)
+        cls.app.timer.stop()
+        cls.app.tick_timer.stop()
+        cls.addClassCleanup(cls.app.qapp.sendPostedEvents, None, QEvent.DeferredDelete)
+        cls.addClassCleanup(cls.app.engine.deleteLater)
+        cls.addClassCleanup(cls.app.quit)
+        cls.startup = (cls.app.desktop_win, cls.app.settings["display_mode"])
+        cls.app._show_widget()
+        populate(cls.app.store)
+
+    def setUp(self):
+        app = self.app
+        if app.widget is app.floating_win:
+            app.display_action.trigger()
+        self.win = app.widget
+        self.win.setProperty("autoPlace", False)
+        self.win.setProperty("shade", -1)
+        self.win.setProperty("tuning", False)
+        self.win.setProperty("zoom", 100)
+        self.win.setProperty("folded", False)
+        self.win.setProperty("privateMode", False)
+        self.win.setProperty("urgentOnly", False)
+        self.win.setProperty("expandedKey", "")
+        self.win.setPosition(100, 20)
+        app.detail_bridge.set_board(task_view(app.store, NOW))
+        app._refresh_desktop()
+        app._show_widget()
+        app.qapp.processEvents()
+
+    def item(self, name, window=None):
+        queue = [(window or self.win).contentItem()]
+        while queue:
+            item = queue.pop()
+            if item.objectName() == name:
+                return item
+            queue.extend(item.childItems())
+        self.fail("找不到控件 " + name)
+
+    def click(self, name, window=None):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        item = self.item(name, window)
+        self.assertTrue(item.isVisible(), name)
+        point = item.mapToScene(item.boundingRect().center()).toPoint()
+        QTest.mouseClick(window or self.win, Qt.LeftButton, Qt.NoModifier, point)
+        self.app.qapp.processEvents()
+
+    def test_visibility_filter_privacy_and_retry(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        self.assertEqual(self.startup, (None, "floating"))
+        self.assertTrue(self.win.flags() & Qt.WindowStaysOnBottomHint)
+        self.assertFalse(self.win.flags() & Qt.WindowStaysOnTopHint)
+        self.assertFalse(self.app.floating_win.isVisible())
+        self.click("desktop-urgent")
+        self.assertEqual(self.item("desktop-list").property("count"), 2)
+        QTest.mouseClick(self.win, Qt.LeftButton, Qt.NoModifier, QPoint(90, 266))
+        self.assertIn("期末考试", self.win.property("expandedKey"))
+        self.click("desktop-privacy")
+        self.assertFalse(self.win.property("expandedKey"))
+        self.assertEqual(self.win.property("view")["items"], [])
+        self.click("desktop-fold")
+        self.assertEqual(self.win.height(), 68)
+        self.click("desktop-fold")
+        self.assertTrue(self.win.property("privateMode"))
+        self.click("desktop-privacy")
+        self.click("desktop-all")
+        self.assertEqual(self.item("desktop-list").property("count"), 4)
+        refresh = Mock()
+        with patch.object(self.app.detail_bridge, "_refresh_hw_cb", refresh):
+            self.click("desktop-refresh")
+            self.click("desktop-refresh")
+            refresh.assert_called_once()
+            self.app.detail_bridge.set_refreshing(False)
+        self.app.toggle_widget()
+        self.assertFalse(self.win.isVisible())
+        self.app.toggle_widget()
+        self.assertTrue(self.win.isVisible())
+
+    def test_drag_resize_and_restore(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+
+        from assistant.ui.desktop import create_desktop
+        from assistant.ui.detail import load_settings
+        for target in ("desktop-drag", "desktop-resize"):
+            grip = self.item(target)
+            start = grip.mapToScene(grip.boundingRect().center()).toPoint()
+            QTest.mousePress(self.win, Qt.LeftButton, Qt.NoModifier, start)
+            QTest.mouseMove(self.win, start + QPoint(32, 12))
+            QTest.mouseRelease(self.win, Qt.LeftButton, Qt.NoModifier, start + QPoint(32, 12))
+            self.app.qapp.processEvents()
+        self.assertGreater(self.win.x(), 100)
+        self.assertGreater(self.win.property("zoom"), 100)
+        self.click("desktop-privacy")
+        self.click("desktop-fold")
+        stored = load_settings()
+        self.assertEqual(stored["display_mode"], "desktop")
+        restored = create_desktop(self.app.engine, stored["desktop_layout"], self.win.property("view"))
+        self.assertEqual(restored.geometry(), self.win.geometry())
+        self.assertTrue(restored.property("privateMode"))
+        self.assertTrue(restored.property("folded"))
+
+    def test_appearance_slider_auto_and_restore(self):
+        from assistant.ui.desktop import create_desktop, refresh_shade
+        from assistant.ui.detail import load_settings
+        with patch("assistant.ui.desktop.wallpaper_shade", return_value=28) as sample:
+            refresh_shade(self.win)
+            self.assertEqual(self.win.property("strength"), 28)
+            self.click("desktop-appearance")
+            self.click("desktop-shade")
+            self.assertEqual(self.win.property("strength"), 50)
+            self.assertEqual(self.win.opacity(), 1)
+            saved = load_settings()["desktop_layout"]
+            self.assertEqual(saved["shade"], 50)
+            restored = create_desktop(self.app.engine, saved, self.win.property("view"))
+            self.assertEqual(restored.property("strength"), 50)
+            sample.assert_called_once()
+            sample.return_value = 78
+            self.click("desktop-shade-auto")
+            self.assertEqual(self.win.property("strength"), 78)
+            self.assertEqual(load_settings()["desktop_layout"]["shade"], -1)
+            self.click("desktop-done")
+            self.assertFalse(self.win.property("tuning"))
+
+    def test_auto_position_and_old_layout(self):
+        from PySide6.QtCore import QRect
+
+        from assistant.ui.desktop import create_desktop, fit_desktop
+        from assistant.ui.detail import load_settings
+        screen = Mock()
+        with patch("assistant.ui.desktop.QGuiApplication") as gui:
+            gui.primaryScreen.return_value = gui.screenAt.return_value = screen
+            area = QRect(0, 0, 1707, 960)
+            screen.availableGeometry.return_value = screen.geometry.return_value = area
+            self.click("desktop-appearance")
+            self.click("desktop-reset")
+            self.assertTrue(load_settings()["desktop_layout"]["auto_place"])
+            self.assertTrue(area.contains(self.win.geometry()))
+            self.assertGreater(self.win.x(), area.width() * .70)
+            origin = self.win.position()
+            self.click("desktop-fold")
+            self.assertEqual(origin, self.win.position())
+            self.click("desktop-fold")
+            area = QRect(-1280, 0, 1280, 720)
+            screen.availableGeometry.return_value = screen.geometry.return_value = area
+            fit_desktop(self.win)
+            self.assertTrue(area.contains(self.win.geometry()))
+            self.assertLess(self.win.property("zoom"), 100)
+            old = create_desktop(self.app.engine, {"x": -1170, "y": 20, "zoom": 110, "shade": "invalid"},
+                                 self.win.property("view"))
+            self.assertFalse(old.property("autoPlace"))
+            self.assertEqual((old.x(), old.y(), old.property("zoom")), (-1170, 20, 110))
+            self.assertEqual(old.property("shade"), -1)
+
+    def test_short_filter_shrinks_without_losing_footer(self):
+        area = self.win.screen().availableGeometry()
+        height = self.win.height()
+        self.click("desktop-urgent")
+        self.assertLess(self.win.height(), height)
+        self.win.setY(area.bottom() + 1 - self.win.height())
+        self.click("desktop-all")
+        self.assertEqual(self.win.height(), height)
+        self.assertTrue(area.contains(self.win.geometry()))
+
+    def test_switch_from_settings_and_tray(self):
+        from PySide6.QtTest import QSignalSpy
+
+        from assistant.ui.detail import load_settings
+        details = self.app.detail_win
+        self.click("desktop-settings")
+        self.assertTrue(details.isVisible())
+        self.assertFalse(self.win.isVisible())
+        self.click("mode-floating", details)
+        self.click("save-settings", details)
+        self.assertEqual(load_settings()["display_mode"], "floating")
+        self.assertFalse(self.app.widget.isVisible())
+        self.assertTrue(QSignalSpy(details.visibleChanged).wait(2000))
+        self.assertFalse(details.isVisible())
+        self.assertTrue(self.app.floating_win.isVisible())
+        self.assertFalse(self.app.display_action.isChecked())
+        self.app.display_action.trigger()
+        self.assertIs(self.app.widget, self.win)
+        self.assertFalse(self.app.floating_win.isVisible())
+        self.assertTrue(self.win.isVisible())
+        self.assertTrue(self.item("mode-desktop", details).property("chosen"))
+        self.assertEqual(load_settings()["display_mode"], "desktop")
+
+    def test_scroll_survives_minute_update(self):
+        tasks = self.item("desktop-list")
+        board = task_view(self.app.store, NOW)
+        board["items"] = [dict(board["items"][0], title=f"第 {i} 章") for i in range(16)]
+        board.update(total=16, urgent=16)
+        self.app.detail_bridge.set_board(board)
+        self.app.qapp.processEvents()
+        tasks.setProperty("contentY", 325.0)
+        self.app.qapp.processEvents()
+        self.assertAlmostEqual(tasks.property("contentY"), 325)
+        updated = [dict(row, remainText="1 小时 59 分") for row in board["items"]]
+        self.app.detail_bridge.set_board(dict(board, items=updated))
+        self.app.qapp.processEvents()
+        self.assertAlmostEqual(tasks.property("contentY"), 325)
+        self.click("desktop-urgent")
+        self.assertAlmostEqual(tasks.property("contentY"), 0)
+
+    def test_tray_save_error_keeps_current_window(self):
+        from assistant.ui.detail import load_settings
+        with patch("assistant.app.save_settings", side_effect=OSError("disk full")), \
+                self.assertLogs("app", level="ERROR"):
+            self.app.display_action.trigger()
+        self.assertIs(self.app.widget, self.win)
+        self.assertTrue(self.win.isVisible())
+        self.assertTrue(self.app.display_action.isChecked())
+        self.assertEqual(load_settings()["display_mode"], "desktop")
+
+
+if __name__ == "__main__":
+    unittest.main()

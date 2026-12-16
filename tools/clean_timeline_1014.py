@@ -5,17 +5,19 @@
 这里把存量脏数据删掉。备份 → store.json.pre_clean_1014.bak
 用法：python tools/clean_timeline_1014.py
 """
-import json
+import sys
 import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STORE = ROOT / "store.json"
+sys.path.insert(0, str(ROOT))
+from xuexitong_mcp.storage import data_root, read_private, write_private
+STORE = data_root() / "store.json"
 BAD_BATCH = "2026-09-30T12:23"   # 污染批次签名（kind=notice + 该时间戳）
 
 
 def main() -> None:
-    data = json.loads(STORE.read_text(encoding="utf-8"))
+    data = read_private(STORE)
     tl = data.get("timeline", [])
     before = len(tl)
     kept = [e for e in tl
@@ -25,8 +27,7 @@ def main() -> None:
     if dropped:
         shutil.copy2(STORE, STORE.with_suffix(".json.pre_clean_1014.bak"))
         data["timeline"] = kept
-        STORE.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                         encoding="utf-8")
+        write_private(STORE, data)
     print(f"timeline: {before} -> {len(kept)}（删除旧学期通知事件 {dropped} 条）")
     for e in kept[:10]:
         print("  保留:", e.get("kind"), e.get("time"), str(e.get("title"))[:30])

@@ -10,16 +10,6 @@ Item {
     // 右键菜单当前指向的卡（菜单项要用它的 url/course/title）
     property var menuCard: null
 
-    // 待办数（过期/截止未知不算，它们已沉底淡化）
-    readonly property int pendingCount: {
-        let n = 0
-        for (let i = 0; i < Bridge.ddlRows.length; i++) {
-            const u = Bridge.ddlRows[i].urgency
-            if (u !== "expired" && u !== "unknown") n++
-        }
-        return n
-    }
-
     onVisibleChanged: {
         if (visible) fade.restart()
         else hwMenu.visible = false
@@ -43,42 +33,9 @@ Item {
             x: 12; width: parent.width - 24
             spacing: 8
 
-            // 分组标题（FLstyle：13px 灰、卡外上方、带小图标）
-            Item {
-                width: parent.width; height: 26
-                Row {
-                    anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
-                    Glyphs {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 12; height: 12; thickness: 2
-                        kind: 2   // Doc
-                        color: Ui.Theme.fg2
-                    }
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "待办截止"
-                        color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsTitle; font.weight: Font.Medium
-                        font.family: Ui.Theme.fontFamily
-                    }
-                }
-                Rectangle {
-                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                    width: cntTxt.width + 16; height: 20; radius: 10
-                    color: Ui.Theme.badge
-                    visible: page.pendingCount > 0
-                    Text {
-                        id: cntTxt
-                        anchors.centerIn: parent
-                        text: page.pendingCount + " 项待交"
-                        color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsCap
-                        font.family: Ui.Theme.fontFamily
-                    }
-                }
-            }
-
+            TaskHeader { id: taskHeader; width: col.width; compact: true }
             Repeater {
-                model: Bridge.ddlRows
+                model: taskHeader.results
                 delegate: Rectangle {
                     id: hwCard
                     width: col.width; height: 56
@@ -119,56 +76,54 @@ Item {
                         }
                     }
 
-                    Row {
-                        anchors.fill: parent
-                        anchors.leftMargin: 10; anchors.rightMargin: 12
-                        spacing: 9
-
-                        // 课程色徽章（课程身份色，28 小方章）
-                        Rectangle {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 28; height: 28; radius: 8
-                            color: modelData.cbg || Ui.Theme.track
-                            Text {
-                                anchors.centerIn: parent
-                                text: modelData.course.length > 0 ? modelData.course[0] : "?"
-                                color: modelData.cfg || Ui.Theme.fg2
-                                font.pixelSize: 12; font.bold: true
-                                font.family: Ui.Theme.fontFamily
-                            }
+                    Rectangle {
+                        id: badge
+                        x: 10; anchors.verticalCenter: parent.verticalCenter
+                        width: 28; height: 28; radius: 8
+                        color: modelData.cbg || Ui.Theme.track
+                        Text {
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: modelData.course.length > 0 ? modelData.course[0] : "考"
+                            color: modelData.cfg || Ui.Theme.fg2
+                            font.pixelSize: 12; font.bold: true; font.family: Ui.Theme.fontFamily
                         }
-
-                        Column {
-                            anchors.verticalCenter: parent.verticalCenter; spacing: 3
-                            width: parent.width - 28 - 100 - 22
-                            Text {
-                                text: modelData.course
-                                color: Ui.Theme.fg3; font.pixelSize: Ui.Theme.fsCap
-                                font.family: Ui.Theme.fontFamily
-                                elide: Text.ElideRight; width: parent.width
-                            }
-                            Text {
-                                text: modelData.title
-                                color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsBody; font.weight: Font.Medium
-                                font.family: Ui.Theme.fontFamily
-                                elide: Text.ElideRight; width: parent.width
-                                wrapMode: Text.WrapAnywhere; maximumLineCount: 2
-                            }
+                    }
+                    Column {
+                        anchors.left: badge.right; anchors.leftMargin: 8
+                        anchors.right: rightInfo.left; anchors.rightMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter; spacing: 3
+                        Text {
+                            textFormat: Text.PlainText
+                            text: (modelData.stale ? "上次同步 · " : "") + (modelData.source || modelData.kind) + (modelData.course ? " · " + modelData.course : "")
+                            color: Ui.Theme.fg3; font.pixelSize: Ui.Theme.fsCap
+                            font.family: Ui.Theme.fontFamily
+                            elide: Text.ElideRight; width: parent.width
                         }
-
-                        Column {
-                            anchors.verticalCenter: parent.verticalCenter; spacing: 3
-                            Text {
-                                text: modelData.deadlineLabel
-                                color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsSub
-                                font.family: Ui.Theme.fontFamily
-                            }
-                            Text {
-                                text: modelData.remainText
-                                color: hwCard.urgencyColor
-                                font.pixelSize: Ui.Theme.fsSub; font.weight: Font.Medium
-                                font.family: Ui.Theme.fontFamily
-                            }
+                        Text {
+                            textFormat: Text.PlainText
+                            text: modelData.title
+                            color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsBody; font.weight: Font.Medium
+                            font.family: Ui.Theme.fontFamily
+                            elide: Text.ElideRight; width: parent.width
+                            wrapMode: Text.WrapAnywhere; maximumLineCount: 2
+                        }
+                    }
+                    Column {
+                        id: rightInfo
+                        anchors.right: parent.right; anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter; spacing: 3
+                        width: 91
+                        Text {
+                            text: modelData.deadlineLabel
+                            color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsSub
+                            font.family: Ui.Theme.fontFamily
+                        }
+                        Text {
+                            text: modelData.remainText
+                            color: hwCard.urgencyColor
+                            font.pixelSize: Ui.Theme.fsSub; font.weight: Font.Medium
+                            font.family: Ui.Theme.fontFamily
                         }
                     }
                     MouseArea {
@@ -178,6 +133,7 @@ Item {
                     // 右键单卡菜单（自绘：Controls 弹窗在无边框 Tool 窗上有幽灵半开前科）
                     MouseArea {
                         anchors.fill: parent
+                        enabled: modelData.kind === "作业"
                         acceptedButtons: Qt.RightButton
                         onClicked: mouse => {
                             page.menuCard = modelData
@@ -200,26 +156,26 @@ Item {
                 color: Ui.Theme.track
                 Text {
                     anchors.centerIn: parent
-                    text: "已隐藏 " + Bridge.ignoredHw + " 条不打算交的作业 · 点击恢复"
+                    text: "已隐藏 " + Bridge.ignoredHw + " 条 · 点击恢复"
                     color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsCap
                     font.family: Ui.Theme.fontFamily
                 }
                 MouseArea {
                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                    onClicked: Bridge.action("hw_unignore_all")
+                    onClicked: DBridge.unignoreAll()
                 }
             }
 
             // 空态（FLstyle：图标井 + 粗标题 + 副文）
             Rectangle {
-                visible: Bridge.ddlRows.length === 0
+                visible: DBridge.board.complete && DBridge.board.total === 0
                 width: parent.width; height: 88; radius: Ui.Theme.radiusLg
                 color: "#FFFFFF"
                 Column {
-                    anchors.centerIn: parent; spacing: 6
+                    anchors.centerIn: parent; width: parent.width; spacing: 6
                     Item {
                         width: 32; height: 32
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        x: (parent.width - width) / 2
                         Rectangle {
                             anchors.fill: parent; radius: 16; color: Ui.Theme.okSoft
                         }
@@ -231,13 +187,13 @@ Item {
                         }
                     }
                     Text {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        text: "没有待交的作业"
+                        width: parent.width; horizontalAlignment: Text.AlignHCenter
+                        text: "当前没有待办"
                         color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsTitle; font.weight: Font.DemiBold
                         font.family: Ui.Theme.fontFamily
                     }
                     Text {
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: parent.width; horizontalAlignment: Text.AlignHCenter
                         text: "数据随每轮巡检更新"
                         color: Ui.Theme.fg3; font.pixelSize: Ui.Theme.fsCap
                         font.family: Ui.Theme.fontFamily

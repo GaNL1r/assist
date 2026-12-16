@@ -1,5 +1,6 @@
 {
   "theme": "auto",
+  "display_mode": "floating",
   "scan_interval_min": 30,
   "dnd": "23:00-07:30",
   "toast_enabled": true,

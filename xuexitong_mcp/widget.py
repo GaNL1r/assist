@@ -146,7 +146,11 @@ def collect_snapshot(client, now: dt.datetime | None = None,
     snap["scanning"] = True
     emit(False)
     try:  # 作业截止：全课程扫描（慢），只对未提交的逐份取详情
-        overview = client.fetch_deadline_overview()
+        from .tasks import warning
+        issues = []
+        overview = client.fetch_deadline_overview(issues=issues)
+        if issues:
+            snap["errors"].append("作业: " + warning(issues))
         snap["deadline_total"] = len(overview)
         snap["overdue"] = sum(1 for r in overview
                               if r["deadline_dt"] and r["deadline_dt"].date() < now.date())
@@ -377,8 +381,10 @@ class Widget:
                 color = T["red"] if (d and d < now) else (
                     T["yellow"] if d and d - now <= dt.timedelta(days=2) else T["sub"])
                 row(color, f"· {r['title'][:13]}  {when}", small=True)
-        else:
+        elif not any(e.startswith("作业:") for e in snap["errors"]):
             row(T["green"], "没有待交作业 ✓", small=True)
+        if any(e.startswith("作业:") for e in snap["errors"]):
+            row(T["yellow"], "作业读取不完整，请刷新重试", small=True)
 
         if not self.expanded:
             return out

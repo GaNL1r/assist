@@ -6,7 +6,6 @@ fmt_countdown），课表协议的坑（周次、dayOfWeek 基数）都在那里
 """
 from datetime import date, datetime
 
-from xuexitong_mcp.client import nearest_datetime_for
 from xuexitong_mcp.widget import fmt_countdown, lesson_rows, pick_current_next
 
 
@@ -38,6 +37,7 @@ def build_snapshot(client, store, now: datetime | None = None,
             sched = cached or None
     if not sched:
         sched = store.get_schedule() if hasattr(store, "get_schedule") else {}
+    snap["has_schedule"] = bool(sched.get("lessons"))
     snap["has_schedule"] = bool(sched.get("lessons"))
     try:
         cur = sched.get("curriculum", {})
@@ -133,24 +133,19 @@ def progress_of(row: dict, now: datetime) -> int:
         return 0
 
 
-def deadline_items(client, horizon_days: int = 14,
-                    only_courses: set[str] | None = None) -> list[dict] | None:
-    """作业看板数据：fetch_deadline_overview 已带 deadline_dt（datetime）。
-
-    only_courses：本学期课名集合。fetch_courses 是全部历史选课，不过滤
-    会把往年没交的作业（如上学期的模电）混进看板当过期垃圾。
-    """
-    try:
-        rows = client.fetch_deadline_overview(horizon_days=horizon_days)
-    except Exception:
-        return None   # 拉取失败：调用方保旧缓存；[] 才是"真没作业"
-    rows = [dict(r) for r in rows if isinstance(r, dict)]
-    if only_courses:
-        def _match(c: str) -> bool:
-            return any(c == a or (a and (a in c or c in a))
-                       for a in only_courses)
-        rows = [r for r in rows if _match(r.get("course", ""))]
-    return rows
+def task_view(store, now: datetime | None = None) -> dict:
+    """从缓存生成桌面待办，与 CLI / MCP 共用统计规则，尊重忽略名单。"""
+    from xuexitong_mcp.tasks import task_board
+    now = now or datetime.now()
+    ignored = set(store.hw_ignores())
+    hw = [r for r in store.get_deadlines() if not store.hw_is_ignored(r, ignored)]
+    board = task_board(hw, store.get_exams(), store.get_progress(), store.task_issues(),
+                       now, links=True, activities=store.get_activities())
+    for row in board["items"]:
+        row["deadline_iso"] = row["time"]
+    # 时间文字、课程颜色沿用原作业卡片，顺序以待办汇总为准。
+    board["items"] = ddl_view(board["items"], now=now, limit=len(board["items"]))
+    return board
 
 
 def active_course_names(store) -> set[str]:
@@ -183,7 +178,7 @@ def exams_view(rows: list[dict], now: datetime | None = None,
     """
     now = now or datetime.now()
     view = []
-    for r in rows:
+    for r in sorted(rows, key=lambda row: _as_dt(row.get("start")) or datetime.max):
         start = _as_dt(r.get("start"))
         end = _as_dt(r.get("end")) or start
         if start is None:
@@ -505,8 +500,7 @@ def ddl_view(items: list[dict], now: datetime | None = None,
     for r in items[:limit]:
         # 双形态匹配：忽略时行可能还没有 url，之后巡检带上了——
         # 只认带 url 的键会让旧忽略悄悄失效
-        c, t, u = r.get("course", ""), r.get("title", ""), r.get("url", "")
-        if Store.hw_key(c, t, u) in ig or Store.hw_key(c, t) in ig:
+        if r.get("kind", "作业") == "作业" and Store.hw_is_ignored(r, ig):
             continue
         dt_ = r.get("deadline_dt")
         if dt_ is None and r.get("deadline_iso"):
@@ -517,6 +511,8 @@ def ddl_view(items: list[dict], now: datetime | None = None,
                 dt_ = None
         cbg, cfg = course_color(r.get("course", ""))
         row = {"course": r.get("course", ""), "title": r.get("title", ""),
+               "kind": r.get("kind", "作业"), "source": r.get("source", ""), "stale": bool(r.get("stale")),
+               "urgent": bool(r.get("urgent")),
                "status": r.get("status", ""), "cbg": cbg, "cfg": cfg,
                "url": r.get("url", "") or "",
                "courseUrl": r.get("courseUrl", "") or ""}
@@ -533,8 +529,16 @@ def ddl_view(items: list[dict], now: datetime | None = None,
                 else fmt_countdown(delta)
             days = delta.total_seconds() / 86400
             row["urgency"] = "expired" if days < 0 else \
-                "high" if days < 1 else "mid" if days < 3 else "low"
+                "high" if days <= 1 else "mid" if days < 3 else "low"
+        if row["kind"] == "任务点":
+            row.update(deadlineLabel="章节进度", remainText=row["status"], urgency="low")
+        elif row["kind"] == "活动" and dt_ is None:
+            row.update(deadlineLabel="截止未知", remainText=row["status"], urgency="low")
+        elif row["kind"] == "考试":
+            row["deadlineLabel"] += " 结束" if row["status"] == "进行中" else " 开考"
         out.append(row)
+    if items and "kind" in items[0]:
+        return out
     # 待办（未来）在前保持原序，已过期/截止未知沉底：
     # "最近截止"横幅取 [0] 时才不会被交不了的作业占据（Judge A #8/B #3）
     pending = [r for r in out if r["urgency"] not in ("expired", "unknown")]

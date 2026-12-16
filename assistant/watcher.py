@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """巡检引擎：定时扫学习通 → 增量对比 → 分级事件。
 
+
 扫描范围策略（控请求量，做温和人类）：
   全量基线扫：所有课程（建基线用，每天最多 1 次）
   常规轮巡：只扫"活跃课程"= 当前学期课表里的课 ∪ 通知中心
-  每课每轮请求：作业列表 1 次 + 资料区递归 1~3 次
+  常规巡检复用每课的作业列表，另读作业详情、课堂活动、任务包和资料区
 调度由上层（app.py 的 QTimer 或 CLI while）驱动，本模块只做一轮。
 """
 import logging
@@ -13,7 +14,10 @@ import time
 from .classify import (classify_exam, classify_homework, classify_hw_status,
                        classify_material, classify_notice,
                        material_is_homeworkish, probe_dir)
-from .snapshot import parse_exam_rows
+from xuexitong_mcp.activities import read_activities
+from xuexitong_mcp.tasks import (course_key, issue, read_courses, read_exams,
+                                 read_progress, selected_courses)
+from .snapshot import active_course_names
 from .store import Store
 
 log = logging.getLogger("watcher")
@@ -71,6 +75,7 @@ class Watcher:
         self.probe_download = probe_download   # medium 资料是否下载读内容确认
         self.max_courses = max_courses_per_scan
         self.on_events = None         # callable(list[Event])，UI/CLI 注入
+        self.fresh_deadlines = []    # 提醒只使用本轮确认的截止时间
         self._record_events = True    # 全量扫往年课时置 False：只建基线不入线
 
     # ---------- 主流程 ----------
@@ -81,79 +86,59 @@ class Watcher:
 
         stop_check() 返回 True 时尽快收尾退出（用户退出程序时用）。
         """
+        self.fresh_deadlines = []
         events: list[Event] = []
         try:
             lg = self.client.ensure_login()
             if not lg.ok:  # ensure_login 内部已兜异常，这里必须显式判结果
-                log.warning("登录保持失败：%s", lg.msg)
+                self._failed_login()
                 return events
-        except Exception as e:
-            log.warning("登录保持失败：%s", e)
+        except Exception:
+            self._failed_login()
             return events
 
-        # 课表活跃课程集合（顺带刷新课表缓存，UI 也能用）。
-        # 判定以课名为准：服务端 lesson.courseId 有 6/11 门是空串（真实
-        # 缓存实锤），按 id 匹配会把毛概/电磁场整批踢出巡检范围
-        sched_names: set[str] = set()
-        active_cids: set[str] = set()
-        try:
-            sched = self.client.fetch_schedule_full(refresh=False)
-            if hasattr(self.store, "set_schedule") and sched.get("lessons"):
-                self.store.set_schedule(sched)   # 回写落盘缓存供下次秒开
-            for ls in sched.get("lessons", []):
-                n = (ls.get("name") or "").strip()
-                if n:
-                    sched_names.add(n)
-                cid = str(ls.get("courseid") or ls.get("courseId") or "")
-                if cid:
-                    active_cids.add(cid)
-        except Exception as e:
-            log.warning("课表获取失败，本轮按已存活跃集扫：%s", e)
+        # 常规巡检、待办和章节进度使用相同的课表范围。
+        scope_issues = self._sync_schedule()
+        courses, problems = read_courses(self.client)
+        lessons = self.store.get_schedule().get("lessons", [])
+        active = selected_courses(courses, lessons=lessons)
+        active_keys = {course_key(c) for c in active}
+        targets = courses if full else active[:self.max_courses]
+        if not full and not lessons:
+            targets = []  # 无课表时仍查询全部待办，但跳过资料扫描。
 
-        courses = self.client.fetch_courses()
-        if sched_names:
-            def _name_active(c: dict) -> bool:
-                n = (c.get("name") or "").strip()
-                return any(n == k or (k in n or n in k) for k in sched_names)
-            # 名字对上但课表没给 id 的课，用课程列表里的真实 id 补进活跃集
-            active_cids |= {str(c["courseid"]) for c in courses
-                            if _name_active(c)}
-        if active_cids:
-            self.store.set_active(active_cids)
-
-        if full:
-            targets = courses
-        else:
-            targets = [c for c in courses
-                       if str(c["courseid"]) in active_cids][:self.max_courses]
-
+        scanned = {}
         for c in targets:
             if stop_check and stop_check():
                 log.info("收到退出请求，本轮扫描提前收尾")
-                break
+                return events
             try:
                 # 全量扫的目的是给往年课建基线；非本学期课的事件只会
                 # 污染动态页和未读角标（"模拟电子技术基础"实锤）。
-                # 活跃集为空=课表没拉到，不过滤兜底
-                inactive = (full and active_cids
-                            and str(c["courseid"]) not in active_cids)
-                self._record_events = not inactive
-                events += self._scan_course(c)
+                self._record_events = course_key(c) in active_keys
+                events += self._scan_course(c, scanned)
             except Exception as e:
                 msg = str(e)
                 if HOMEWORK_CLOSED_MARK in msg:
                     self.store.set_homework_open(self._cid(c), False)
                     continue
-                log.warning("课程 %s 扫描失败：%s", c.get("name"), msg)
+                log.warning("课程 %s 扫描失败，保留已读数据", c.get("name"))
             finally:
                 self._record_events = True
             time.sleep(0.8)   # 课间小歇，别像机器
 
+        if stop_check and stop_check():
+            return events
+        if lessons and active_keys and not problems:
+            self.store.set_active(active_keys)
+        self._refresh_course_tasks(active, issues=scope_issues + problems,
+                                   stop_check=stop_check, scanned=scanned)
+        if stop_check and stop_check():
+            return events
         events += self._scan_exams()
         events += self._scan_notices()
-        # 任务点总览只在每日全量基线扫时做（逐课查询重），常规轮巡不碰
-        if full:
-            self.refresh_progress(stop_check, courses)
+        if full or not self.store.progress_date:
+            self.refresh_progress(stop_check, courses, issues=problems)
         self.store.mark_scan(full=full)
         if events and self.on_events:
             try:
@@ -162,14 +147,74 @@ class Watcher:
                 log.warning("事件回调失败：%s", e)
         return events
 
-    @staticmethod
-    def _cid(c: dict) -> str:
-        """store 主键：courseid|clazzid（同一课程两个班各自独立基线）。"""
-        return f"{c.get('courseid', '')}|{c.get('clazzid', '')}"
+    _cid = staticmethod(course_key)
+
+    def _sync_schedule(self, refresh=False) -> list[dict]:
+        """确定本学期课程范围。没有可用课表时明确告知查询范围。"""
+        try:
+            sched = self.client.fetch_schedule_full(refresh=refresh)
+            if sched.get("lessons"):
+                self.store.set_schedule(sched)
+                return []
+        except Exception:
+            pass
+        reason = "不可用，已用上次课表" if active_course_names(self.store) else "不可用，已查询全部课程"
+        return [issue("课表", reason=reason)]
+
+    def _failed_login(self) -> None:
+        """登录失败时保留上次待办，提醒用户重新同步。"""
+        self.fresh_deadlines = []
+        log.warning("登录失败，保留上次待办")
+        problems = [issue("登录")]
+        self.store.set_deadlines([], problems)
+        self.store.set_exams([], problems)
+        self.store.set_progress([], problems)
+        self.store.set_activities([], problems)
+
+    def _refresh_course_tasks(self, courses, *, issues, refresh=False, stop_check=None,
+                              scanned=None) -> None:
+        """常规巡检复用本轮作业列表，手动刷新时跳过短缓存。"""
+        self.fresh_deadlines = []
+        try:
+            self.fresh_deadlines = self.client.fetch_deadline_overview(
+                horizon_days=None, courses=courses, issues=issues, refresh=refresh,
+                stop_check=stop_check, scanned=scanned)
+        except InterruptedError:
+            return
+        except Exception:
+            issues.append(issue("同步"))
+        self.store.set_deadlines(self.fresh_deadlines, issues)
+        try:
+            rows, errors = read_activities(self.client, courses, stop_check)
+        except InterruptedError:
+            return
+        errors.extend(problem for problem in issues if problem["source"] == "课程列表")
+        self.store.set_activities(rows, errors)
+
+    def refresh_tasks(self, stop_check=None) -> None:
+        """手动重试，只刷新待办相关来源，不重扫资料和通知。"""
+        try:
+            logged_in = self.client.ensure_login().ok
+        except Exception:
+            logged_in = False
+        if not logged_in:
+            self._failed_login()
+            return
+        scope_issues = []
+        if not active_course_names(self.store) or any(
+                e["source"] == "课表" for e in self.store.task_issues()):
+            scope_issues = self._sync_schedule(refresh=True)
+        courses, problems = read_courses(self.client, refresh=True)
+        active = selected_courses(courses, lessons=self.store.get_schedule().get("lessons", []))
+        self._refresh_course_tasks(active, issues=scope_issues + problems, refresh=True,
+                                   stop_check=stop_check)
+        if not (stop_check and stop_check()):
+            self._scan_exams(manual=True)
+            self.refresh_progress(stop_check, courses, force=True, issues=problems)
 
     # ---------- 单课扫描 ----------
 
-    def _scan_course(self, c: dict) -> list[Event]:
+    def _scan_course(self, c: dict, scanned: dict) -> list[Event]:
         events: list[Event] = []
         cid, cname = self._cid(c), c.get("name", "")
 
@@ -177,7 +222,8 @@ class Watcher:
         hw_state = self.store.course_state(cid, cname)
         if hw_state.get("homework_open", True):
             try:
-                hw = self.client.fetch_homework(c)
+                scanned[cid] = None  # 失败也记录，避免本轮截止看板重复请求
+                hw = scanned[cid] = self.client.fetch_homework(c)
                 items = hw.get("items", [])
                 titles = [it.get("title", "") for it in items]
                 for t in self.store.diff_homework(cid, titles):
@@ -267,20 +313,18 @@ class Watcher:
 
     # ---------- 考试表 / 任务点 ----------
 
-    def _scan_exams(self) -> list[Event]:
+    def _scan_exams(self, manual=False) -> list[Event]:
         """考试安排：每轮 1 个请求；新考试进事件（首见建基线不报）。
 
         只留本学期的——考试表混着往年记录（图论/蓝桥杯/上学期期末），
         全放进来用户看到的就是"八年前的考试"列表。"""
-        try:
-            parsed = parse_exam_rows(self.client.fetch_exams())
-        except Exception as e:
-            log.warning("考试表拉取失败：%s", e)
-            return []
+        parsed, issues = read_exams(self.client)
         term_start = self._term_start()
         if term_start:
             parsed = [r for r in parsed if r["start"].date() >= term_start]
-        self.store.set_exams(parsed)
+        self.store.set_exams(parsed, issues)
+        if issues or manual:
+            return []
         by_key = {f"{r['name']}|{r['start'].strftime('%Y-%m-%d %H:%M')}": r
                   for r in parsed}
         events: list[Event] = []
@@ -305,7 +349,7 @@ class Watcher:
         except Exception:
             return None
 
-    def refresh_progress(self, stop_check=None, courses=None) -> bool:
+    def refresh_progress(self, stop_check=None, courses=None, *, force=False, issues=None) -> bool:
         """任务点总览：逐课查询重（每课 1-2 请求），限速 0.4s/课。
 
         只在每日全量扫或用户手动刷新时跑；只扫本学期课表内的课
@@ -313,35 +357,29 @@ class Watcher:
         会把"今天已刷"记死，整天不再重试。返回是否完整写入。
         """
         from datetime import datetime as _dt
-        if self.store.progress_date == _dt.now().strftime("%Y-%m-%d"):
+        if not force and self.store.progress_date == _dt.now().strftime("%Y-%m-%d"):
             return True
         if courses is None:
-            courses = self.client.fetch_courses()
+            courses, issues = read_courses(self.client)
         # 用户规矩：任务点以本学期为主——往年课（马原/高数/上学期网课）
         # 不再扫不再喊"没上完"。课表锚点拿不到时保底全扫
-        active_ids = {k.split("|")[0] for k, _ in self.store.active_courses()}
-        if active_ids:
-            courses = [c for c in courses
-                       if str(c["courseid"]) in active_ids]
+        lessons = self.store.get_schedule().get("lessons", [])
+        if lessons:
+            courses = selected_courses(courses, lessons=lessons)
+        elif active_keys := {k for k, _ in self.store.active_courses()}:
+            courses = [c for c in courses if course_key(c) in active_keys]
+        if not courses:
+            self.store.set_progress([], issues or [issue("课程列表", reason="为空或没有匹配课程")])
+            return False
         rows: list[dict] = []
         for co in courses:
             if stop_check and stop_check():
                 log.info("任务点总览被中断，丢弃半份数据")
                 return False
-            row = {"course": co["name"], "done": None, "total": None,
-                   "error": None}
-            try:
-                data = self.client.fetch_chapters(co, with_nodes=False)
-                if data["progress"]:
-                    row["done"], row["total"] = data["progress"]
-                else:
-                    row["error"] = "无进度数据"
-            except Exception as e:
-                row["error"] = " ".join(str(e).split())[:60]
-            rows.append(row)
+            rows.append(read_progress(self.client, co))
             time.sleep(0.4)
-        self.store.set_progress(rows)
-        return True
+        self.store.set_progress(rows, issues)
+        return not issues and not any(r.get("error") for r in rows)
 
     def _score_detail(self, c: dict, hw: dict, title: str) -> str:
         """出分事件富化：尽力拉详情页拿"得分 X / 满分 Y"，失败返回空串。"""

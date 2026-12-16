@@ -4,31 +4,24 @@
 headless 模式：不依赖 GUI，打印每轮事件，供测试与手动触发。
 """
 import argparse
-import json
 import logging
-import os
 import sys
 import time
-from pathlib import Path
+from xuexitong_mcp.storage import read_private
+from xuexitong_mcp.tasks import issue
 
 # 兼容从仓库根直接运行（python -m assistant.watch）
 from assistant.paths import ROOT  # noqa: E402
-sys.path.insert(0, str(ROOT))
 
 from assistant.notify import Notifier          # noqa: E402
+from assistant.snapshot import task_view
 from assistant.store import Store              # noqa: E402
 from assistant.watcher import Watcher          # noqa: E402
 from xuexitong_mcp.client import ChaoxingClient  # noqa: E402
 
 
 def load_settings() -> dict:
-    p = ROOT / "settings.json"
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
+    return read_private(ROOT / "settings.json")
 
 
 def fmt_evt(e: dict) -> str:
@@ -58,9 +51,8 @@ def main() -> int:
     except Exception:
         phone = pwd = None
     if not phone or not pwd:
-        print("config.json 里没有学习通账号密码。"
-              "先复制 config.example.json 为 config.json 填好手机号/密码"
-              "（或跑一次桌面助手完成登录），再来巡检。")
+        print("尚未配置学习通账号。请在 Windows 终端运行 xxt configure，"
+              "或设置 CHAOXING_PHONE 和 CHAOXING_PASSWORD 环境变量。")
         return 2
     store = Store(str(ROOT / "store.json"))
     notifier = Notifier(settings)
@@ -78,13 +70,18 @@ def main() -> int:
         print(f"— 巡检开始（{'全量' if args.full else '常规'}）", flush=True)
         try:
             events = w.scan_once(full=args.full)
-        except Exception as e:
-            print(f"— 巡检失败：{e}（网络抖动可重试）", flush=True)
+        except Exception:
+            store.set_deadlines([], [issue("同步")])
+            print("— 巡检失败，已保留上次的待办，请稍后重试。", file=sys.stderr)
             events = []
         print(f"— 本轮事件 {len(events)} 条；last_scan={store.last_scan}", flush=True)
+        board = task_view(store)
+        print(f"— 已读取待办 {board['total']} 项，24 小时内 {board['urgent']} 项")
+        if board["warning"]:
+            print(board["warning"], file=sys.stderr)
         store.save()
         if args.once:
-            return 0
+            return 0 if board["complete"] else 4
         time.sleep(max(5, args.interval) * 60)
 
 

@@ -4,7 +4,7 @@
 本模块只负责"取数据并解析成结构化对象"，不负责文案渲染——
 MCP 工具层的可读文本输出见 server.py。
 
-所有请求自动携带本地持久化 cookie；遇到登录态失效会自动重登录并重试一次。
+Windows 通过 DPAPI 加密保存会话，其他平台会话仅保留在进程内。
 凭据解析优先级：显式参数 > 环境变量 CHAOXING_PHONE/CHAOXING_PASSWORD > config.json。
 """
 
@@ -12,19 +12,22 @@ from __future__ import annotations
 
 import base64
 import html as html_mod
-import json
 import os
 import re
 import time
 from dataclasses import dataclass
 
 import requests
+
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from urllib.parse import unquote
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
+
+from .storage import WINDOWS, data_root, read_private, write_private
+from .tasks import course_key, issue, read_progress
 
 # ---------------------------------------------------------------- 常量
 
@@ -85,6 +88,15 @@ def hidden_value(page_html: str, input_id: str) -> str:
     m = re.search(r'id="%s"[^>]*value="([^"]*)"' % input_id, page_html) or \
         re.search(r'value="([^"]*)"[^>]*id="%s"' % input_id, page_html)
     return m.group(1) if m else ""
+
+
+def parse_school_fid(page_html: str) -> str:
+    """个人主页的学校编号可能来自 JSON 或 JS 声明，不能取链接中的其他 fid。"""
+    match = re.search(
+        r'''(?:["']fid["']\s*:|\b(?:var|let|const)\s+fid\s*=)\s*(["']?)([0-9]+)\1(?=\s*[,;}<]|\s*$)''',
+        page_html, re.MULTILINE,
+    )
+    return match.group(2) if match else ""
 
 
 def parse_courses(html: str) -> list[dict]:
@@ -279,7 +291,8 @@ def parse_exam_rows(raw_rows, now=None) -> list[dict]:
     now = now or datetime.now(_TZ_CN)
     out = []
     for tds in raw_rows:
-        if not isinstance(tds, list) or len(tds) < 8:
+        if (not isinstance(tds, list) or len(tds) < 8
+                or any(v is not None and not isinstance(v, str) for v in tds[1:8])):
             continue
         name, time_s = (tds[1] or "").strip(), (tds[2] or "").strip()
         m = re.match(r"(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})", time_s)
@@ -292,6 +305,8 @@ def parse_exam_rows(raw_rows, now=None) -> list[dict]:
             end = datetime.strptime(f"{e.group(1)} {e.group(2)}",
                                     "%Y-%m-%d %H:%M") if e else start
         except ValueError:
+            continue
+        if end < start:
             continue
         out.append({"name": name, "start": start, "end": end,
                     "durationMin": (tds[3] or "").strip(),
@@ -395,30 +410,13 @@ class AuthResult:
 class ChaoxingClient:
     """学习通 Web 端接口客户端（只读）。
 
-    会话cookie 持久化到 config_dir/session_cookies.json，跨进程复用免登录。
+    Windows 会话加密保存在 config_dir/session_cookies.json。
     """
 
     def __init__(self, config_dir: str | None = None,
                  phone: str | None = None, password: str | None = None,
                  timeout: float = TIMEOUT):
-        if config_dir is None:
-            # 默认凭据目录（按优先级）：XXT_HOME 环境变量 > 仓库根目录
-            # （config.example.json 所在层）> 包目录 > 当前工作目录。
-            # 非 editable 的 `pip install .` 会把包复制进 site-packages，
-            # 前两层都找不到 config.json，用 XXT_HOME / cwd 兜底。
-            pkg_dir = os.path.dirname(os.path.abspath(__file__))
-            root_dir = os.path.dirname(pkg_dir)
-            xxt_home = os.environ.get("XXT_HOME")
-            if xxt_home:  # 显式指定数据目录就只认它，避免和别的项目的 config.json 串用
-                config_dir = os.path.expanduser(xxt_home)
-            else:
-                candidates = [root_dir, pkg_dir, os.getcwd()]
-                config_dir = next(
-                    (os.path.expanduser(d) for d in candidates
-                     if os.path.exists(
-                         os.path.join(os.path.expanduser(d), "config.json"))),
-                    root_dir)
-        self.config_dir = config_dir
+        self.config_dir = os.fspath(config_dir if config_dir is not None else data_root())
         self.config_file = os.path.join(self.config_dir, "config.json")
         self.cookie_file = os.path.join(self.config_dir, "session_cookies.json")
         self.timeout = timeout
@@ -428,6 +426,7 @@ class ChaoxingClient:
         self._base_html: str | None = None   # 登录探测拉过的 /base 页（含 fid）
         self._courses_cache: list[dict] | None = None
         self._courses_cache_at = 0.0
+        self.course_list_partial = False
         self._hw_cache: dict[tuple, tuple[float, dict]] = {}  # (courseid, clazzid) → (时刻, 数据)
         self._sched_full_cache: dict | None = None
         self._sched_full_cache_at = 0.0
@@ -445,12 +444,10 @@ class ChaoxingClient:
         adapter = HTTPAdapter(max_retries=retry)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
-        if os.path.exists(self.cookie_file):
-            try:
-                with open(self.cookie_file, encoding="utf-8") as f:
-                    s.cookies.update(json.load(f))
-            except Exception:
-                pass
+        if WINDOWS:
+            # 有效会话可能很久不触发登录，也要在首次启动时迁移旧配置。
+            read_private(self.config_file)
+            s.cookies.update(read_private(self.cookie_file))
         return s
 
     def _load_credentials(self) -> tuple[str | None, str | None]:
@@ -459,26 +456,14 @@ class ChaoxingClient:
         password = self._explicit_password or os.environ.get("CHAOXING_PASSWORD")
         if phone and password:
             return phone, password
-        if os.path.exists(self.config_file):
-            try:
-                with open(self.config_file, encoding="utf-8") as f:
-                    cfg = json.load(f)
-                phone, password = cfg.get("phone"), cfg.get("password")
-                # 手写 config.json 时手机号可能写成数字字面量（解析成 int），统一转字符串
-                return (str(phone).strip() if phone is not None else None,
-                        str(password) if password is not None else None)
-            except Exception:
-                pass
-        return None, None
+        cfg = read_private(self.config_file)
+        phone, password = cfg.get("phone"), cfg.get("password")
+        return (str(phone).strip() if phone is not None else None,
+                str(password) if password is not None else None)
 
     def _save_cookies(self) -> None:
-        try:
-            os.makedirs(self.config_dir, exist_ok=True)  # XXT_HOME 可能还不存在
-            cookies = {c.name: c.value for c in self.session.cookies}
-            with open(self.cookie_file, "w", encoding="utf-8") as f:
-                json.dump(cookies, f)
-        except Exception:
-            pass
+        if WINDOWS:
+            write_private(self.cookie_file, {c.name: c.value for c in self.session.cookies})
 
     def login(self, phone: str | None = None, password: str | None = None) -> AuthResult:
         """账号密码登录；成功后 cookie 持久化并刷新登录探测缓存。"""
@@ -568,21 +553,26 @@ class ChaoxingClient:
     def fetch_courses(self, refresh: bool = False) -> list[dict]:
         """我学的课程列表（带 5 分钟缓存；refresh=True 强制重新拉取）。"""
         now = time.time()
-        if (not refresh and self._courses_cache is not None
+        if (not refresh and self._courses_cache and not self.course_list_partial
                 and now - self._courses_cache_at < COURSES_CACHE_TTL):
             return self._courses_cache
         # 复用登录探测拉过的 /base 页取 fid——同一条命令别对同一 URL 请求两次
         base = getattr(self, "_base_html", None) or self.get(URL_BASE).text
-        m = (re.search(r'"fid"\s*:\s*"?(\d+)"?', base)
-             or re.search(r"var fid = '(\d+)'", base))
-        if not m:   # 以前兜底成作者学校的 427，别人的账号会静默查空课程
+        fid = parse_school_fid(base)
+        if not fid:
             raise RuntimeError(
                 "无法从 /base 页面解析 fid（登录态可能已失效或页面改版）")
-        fid = m.group(1)
         r = self.get(URL_COURSELIST, params={
             "courseType": 1, "courseFid": fid,
             "courseTeacherid": 0, "courseOrderBy": 0})
+        r.raise_for_status()
         self._courses_cache = parse_courses(r.text)
+        # 列表中有课程入口但无法识别选课标识时，保留能识别的部分。
+        entries = re.findall(r"stucoursemiddle\?[^\s\"'<>]+", r.text)
+        self.course_list_partial = any(not re.match(
+            r"stucoursemiddle\?courseid=\d+&clazzid=\d+&cpi=\d+", link) for link in entries)
+        if any(c["name"] == "?" for c in self._courses_cache):
+            self.course_list_partial = True
         self._courses_cache_at = now
         return self._courses_cache
 
@@ -608,9 +598,11 @@ class ChaoxingClient:
 
     def fetch_course_page(self, c: dict) -> str:
         """课程中间页 HTML（stucoursemiddle），含 enc/openc/workEnc 等隐藏域。"""
-        return self.get(URL_STUMIDDLE, params={
+        response = self.get(URL_STUMIDDLE, params={
             "courseid": c["courseid"], "clazzid": c["clazzid"], "cpi": c["cpi"],
-            "ismooc2": 1, "v": 2}).text
+            "ismooc2": 1, "v": 2})
+        response.raise_for_status()
+        return response.text
 
     def fetch_profile(self) -> dict:
         """个人资料：姓名/学校/uid/fid/学期信息。"""
@@ -619,13 +611,11 @@ class ChaoxingClient:
                 or re.search(r"账号：([^<\s]{1,20})", base))
         school = re.search(r'id="siteName"[^>]*title="([^"]+)"', base)
         uid = re.search(r"var uid =\s*'?(\d+)'?", base)
-        fid = (re.search(r'"fid"\s*:\s*"?(\d+)"?', base)
-               or re.search(r"var fid = '(\d+)'", base))
         profile = {
             "name": name.group(1) if name else "?",
             "school": school.group(1) if school else "?",
             "uid": uid.group(1) if uid else "?",
-            "fid": fid.group(1) if fid else "?",
+            "fid": parse_school_fid(base) or "?",
         }
         try:
             cur = self.post(URL_SCHEDULE, data={}).json().get("data", {}).get("curriculum") or {}
@@ -848,20 +838,35 @@ class ChaoxingClient:
             "courseId": c["courseid"], "classId": c["clazzid"], "cpi": c["cpi"],
             "ut": "s", "openc": openc, "enc": work_enc,
             "t": int(time.time() * 1000), "stuenc": page_enc, "isdisplaytable": 2})
+        r.raise_for_status()
         html = r.text
         if "没有此页面访问权限" in html:
             raise RuntimeError("作业页签名校验失败（动态 enc），请稍后重试")
         m_prog = re.search(r"<span>(\d+)/(\d+)</span>\s*</div>\s*</div>", html)
-        items = re.findall(
-            r'<li onclick="goTask\(this\);" data="([^"]+)"[\s\S]*?'
-            r'<p class="overHidden2 fl">([^<]+)</p>[\s\S]*?<p class="status fl">([^<]*)</p>', html)
+        # 同一张作业卡的点击和键盘事件都会调用 goTask，按卡片计数。
+        # 逐卡提取，避免缺标题的卡片误用下一张卡的标题和状态。
+        cards = re.findall(r'<li\b([^>]*\bgoTask\(this\)[^>]*)>(.*?)</li>', html, re.DOTALL)
+        items = []
+        for attrs, body in cards:
+            link = re.search(r'\bdata="([^"]+)"', attrs)
+            title = re.search(r'<p class="overHidden2 fl">([^<]+)</p>', body)
+            status = re.search(r'<p class="status fl">([^<]*)</p>', body)
+            if link and title and status:
+                items.append((link.group(1), title.group(1), status.group(1)))
+        if not items and not (m_prog and int(m_prog.group(2)) == 0) and not re.search(
+                r"暂无(?:任何)?作业|还没有作业|未发布作业|没有相关作业|暂无数据", html):
+            raise ValueError("未能识别作业列表")
+        partial = len(re.findall(r'<\w+\b[^>]*\bgoTask\(this\)[^>]*>', html)) > len(items)
         result = {
             "progress": (int(m_prog.group(1)), int(m_prog.group(2))) if m_prog else None,
             "items": [{"index": i + 1, "title": t.strip(), "status": s.strip(),
                        "url": unquote(u)}
                       for i, (u, t, s) in enumerate(items)],
         }
-        self._hw_cache[key] = (now, result)
+        if partial:
+            result["partial"] = True
+        else:
+            self._hw_cache[key] = (now, result)
         return result
 
     def fetch_homework_detail(self, c: dict, index: int) -> dict:
@@ -884,9 +889,12 @@ class ChaoxingClient:
         return detail
 
     def fetch_deadline_overview(self, course: str | None = None,
-                                horizon_days: int = 90,
+                                horizon_days: int | None = 90,
                                 only_courses: set[str] | None = None,
-                                errors: list[str] | None = None
+                                errors: list[str] | None = None, *,
+                                issues: list[dict] | None = None, refresh: bool = False,
+                                courses: list[dict] | None = None, stop_check=None,
+                                scanned: dict | None = None
                                 ) -> list[dict]:
         """全部（或 course 指定一门）课程的未完成作业 → 截止看板数据。
 
@@ -898,44 +906,78 @@ class ChaoxingClient:
         errors：传入 list 时，拉取失败的课名会 append 进去——调用方
         （CLI/巡检）据此区分"真没作业"和"拉取失败"，不汇报就是漏交风险。
         """
+        def report(source, co=None, reason="读取失败"):
+            problem = issue(source, co, reason)
+            if issues is not None and problem not in issues:
+                issues.append(problem)
+            if errors is not None and (problem["course"] or source) not in errors:
+                errors.append(problem["course"] or source)
+
         if course:
             found = self.find_course(course)
             if not found:
                 raise RuntimeError(f"未找到包含「{course}」的课程")
             courses = [found]
-        else:
-            courses = self.fetch_courses()
-        if only_courses:   # 空集=没拿到课表，别把看板过滤成全空
-            courses = [c for c in courses
-                       if any(k in c["name"] or c["name"] in k
-                              for k in only_courses)]
+        elif courses is None:
+            courses = self.fetch_courses(refresh=True) if refresh else self.fetch_courses()
+        if getattr(self, "course_list_partial", False):
+            report("课程列表", reason="部分课程无法识别")
+        if only_courses:
+            courses = [c for c in courses if any(k in c["name"] or c["name"] in k
+                                                 for k in only_courses)]
+        if not courses and not any(e["source"] == "课程列表" for e in issues or []):
+            report("课程列表", reason="为空或没有匹配课程")
         today = datetime.now(_TZ_CN).date()
-        horizon = today + timedelta(days=max(1, horizon_days))
+        horizon = today + timedelta(days=max(1, horizon_days)) if horizon_days is not None else None
         rows: list[dict] = []
         for co in courses:
+            if stop_check and stop_check():
+                raise InterruptedError
             try:
-                hw = self.fetch_homework(co)
+                if scanned is not None and course_key(co) in scanned:
+                    hw = scanned[course_key(co)]
+                else:
+                    hw = self.fetch_homework(co, refresh=True) if refresh else self.fetch_homework(co)
+                if not hw or not isinstance(hw["items"], list):
+                    raise ValueError
+                if hw.get("partial"):
+                    report("作业", co, "部分条目无法识别")
             except Exception:
-                # 未开放作业功能的课（无 workEnc）跳过，但要让调用方知道
-                if errors is not None:
-                    errors.append(co["name"])
+                report("作业", co)
                 continue
             for it in hw["items"]:
-                if not is_homework_pending(it["status"]):
+                if stop_check and stop_check():
+                    raise InterruptedError
+                if (not isinstance(it, dict) or not isinstance(it.get("title"), str)
+                        or not it["title"].strip() or not isinstance(it.get("status") or "", str)
+                        or not isinstance(it.get("url") or "", str)):
+                    report("作业", co, "部分条目无法识别")
                     continue
-                row = {"course": co["name"], "title": it["title"],
-                       "status": it["status"] or "未知",
-                       "url": it["url"] if it["url"].startswith("http") else "",
+                if not is_homework_pending(it.get("status")):
+                    continue
+                url = it.get("url") or ""
+                row = {"course": co["name"], "key": course_key(co), "title": it["title"],
+                       "status": it.get("status") or "未知", "url": url if url.startswith("http") else "",
                        "deadline": None, "deadline_dt": None}
-                if it["url"].startswith("http"):
+                if co.get("cpi"):
+                    row["courseUrl"] = ("https://mooc1.chaoxing.com/visit/stucoursemiddle"
+                                        f"?courseid={co['courseid']}&clazzid={co['clazzid']}"
+                                        f"&cpi={co['cpi']}&ismooc2=1&v=2")
+                if row["url"]:
                     try:
-                        detail = parse_homework_detail(self.get(it["url"]).text)
+                        response = self.get(url)
+                        response.raise_for_status()
+                        detail = parse_homework_detail(response.text)
                         row["deadline"] = detail["deadline"]
                         if detail["deadline"]:
-                            row["deadline_dt"] = nearest_datetime_for(
-                                detail["deadline"], today)
+                            row["deadline_dt"] = nearest_datetime_for(detail["deadline"], today)
+                            if not row["deadline_dt"]:
+                                raise ValueError
+                        elif not any(detail.values()) and "作业详情" not in response.text:
+                            raise ValueError
                     except Exception:
-                        pass  # 详情页拉不到就标记"截止未知"，不中断看板
+                        row["detail_error"] = True
+                        report("作业详情", co, "截止时间未能确认")
                 rows.append(row)
 
         def sort_key(r: dict):
@@ -946,46 +988,52 @@ class ChaoxingClient:
 
         rows.sort(key=sort_key)
         return [r for r in rows
-                if r["deadline_dt"] is None or r["deadline_dt"].date() <= horizon]
+                if horizon is None or r["deadline_dt"] is None or r["deadline_dt"].date() <= horizon]
+
+    def fetch_activity_list(self, course: dict, source: str):
+        """只读取已选课程中当前用户可见的课堂活动或课程任务包。"""
+        params = {"courseId": course["courseid"], "classId": course["clazzid"]}
+        if source == "课堂活动":
+            path = "student/activelist"
+            params.update(fid=0, showNotStartedActive=0)
+        elif source == "任务包":
+            path = "getData"
+            params["DB_STRATEGY"] = "DEFAULT"
+        else:
+            raise ValueError("未知课程任务类型")
+        response = self.get("https://mobilelearn.chaoxing.com/v2/apis/active/" + path, params=params)
+        response.raise_for_status()
+        return response.json()
 
     def fetch_progress_overview(self, stop_check=None,
-                                only_courses: set[str] | None = None
+                                only_courses: set[str] | None = None, *, courses=None
                                 ) -> list[dict]:
         """全部课程的章节任务点完成进度一览（逐课查询，逐课容错，
         未开放章节功能的课记 error 而不是让整个看板失败）。
         stop_check 返回 True 时尽快中止（退出程序时用）。
         only_courses：课名集合（双向包含）——只查本学期课。"""
-        if only_courses:   # 空集=没拿到课表，别扫成全空
-            courses = [c for c in self.fetch_courses()
-                       if any(k in c["name"] or c["name"] in k
-                              for k in only_courses)]
-        else:
+        if courses is None:
             courses = self.fetch_courses()
+        if only_courses:
+            courses = [c for c in courses if any(k in c["name"] or c["name"] in k for k in only_courses)]
         out: list[dict] = []
         for co in courses:
             if stop_check and stop_check():
                 break
-            row = {"course": co["name"], "done": None, "total": None, "error": None}
-            try:
-                data = self.fetch_chapters(co, with_nodes=False)
-                if data["progress"]:
-                    row["done"], row["total"] = data["progress"]
-                else:
-                    row["error"] = "无进度数据"
-            except Exception as e:
-                row["error"] = " ".join(str(e).split())[:60]
-            out.append(row)
+            out.append(read_progress(self, co))
         return out
 
     def fetch_exams(self) -> list[list[str]]:
         """全校考试安排表（每行已去掉 HTML 标签的单元格文本）。"""
         r = self.get(URL_EXAMLIST)
+        r.raise_for_status()
         rows = []
         for row in re.findall(r'<tr[^>]*class="dataTr"[^>]*>([\s\S]*?)</tr>', r.text):
             tds = [html_mod.unescape(re.sub(r"<[^>]+>", "", td)).strip()
                    for td in re.findall(r"<td[^>]*>([\s\S]*?)</td>", row)]
-            if len(tds) >= 9:
-                rows.append(tds)
+            rows.append(tds)
+        if not rows and not re.search(r"暂无(?:相关|符合条件的)?(?:考试|数据)|没有(?:相关)?考试", strip_tags(r.text)):
+            raise ValueError("未能识别考试列表")
         return rows
 
     def fetch_chapters(self, c: dict, with_nodes: bool = True) -> dict:
@@ -999,6 +1047,7 @@ class ChaoxingClient:
             "courseid": c["courseid"], "clazzid": c["clazzid"], "cpi": c["cpi"],
             "enc": page_enc, "openc": openc, "fromMiddle": 1, "ut": "s",
             "t": int(time.time() * 1000)})
+        r.raise_for_status()
         html = r.text
         if "没有此页面访问权限" in html:
             raise RuntimeError("章节页签名校验失败，请稍后重试")
