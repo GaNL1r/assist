@@ -1,0 +1,189 @@
+"""学习通账号离线回归，仅使用临时目录和虚构凭据。"""
+
+import json
+import os
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
+
+from assistant.learning_account import LOGIN_GUIDE, LearningAccount, mask_phone
+from assistant.store import Store
+from xuexitong_mcp import storage
+from xuexitong_mcp.client import URL_BASE, URL_LOGIN, aes_decrypt
+
+PHONE = "13800001234"
+PASSWORD = "dummy-password"
+COOKIE = "fictional-cookie"
+
+
+@unittest.skipUnless(storage.WINDOWS, "Windows DPAPI")
+class LearningAccountTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.dict(os.environ, CHAOXING_PHONE="", CHAOXING_PASSWORD=""))
+        self.config = self.root / "config.json"
+        self.cookies = self.root / "session_cookies.json"
+        self.store = Store(str(self.root / "store.json"))
+        self.account = LearningAccount(self.root, self.store)
+        self.account.restore()
+
+    def fake_login(self, *, success=True, probe_status=200, probe_redirect=False):
+        def post(session, url, **kwargs):
+            self.assertEqual(url, URL_LOGIN)
+            self.assertEqual(aes_decrypt(kwargs["data"]["uname"]), PHONE)
+            self.assertEqual(aes_decrypt(kwargs["data"]["password"]), PASSWORD)
+            session.cookies.set("_uid", COOKIE, domain=".chaoxing.com")
+            return Mock(json=lambda: {"status": success, "msg2": PHONE + PASSWORD + COOKIE})
+
+        def get(session, url, **kwargs):
+            self.assertEqual(url, URL_BASE)
+            return Mock(status_code=probe_status, url=url, text="示例主页",
+                        headers={"Location": "https://passport2.chaoxing.com/login"}
+                        if probe_redirect else {})
+
+        self.stack.enter_context(patch.object(requests.Session, "post", autospec=True, side_effect=post))
+        return self.stack.enter_context(patch.object(requests.Session, "get", autospec=True, side_effect=get))
+
+    def test_saved_login_uses_dpapi_and_can_renew_after_restart(self):
+        probe = self.fake_login()
+        self.assertTrue(self.account.sign_in(PHONE, PASSWORD, True)[0])
+        probe.assert_called_once()
+        self.assertEqual(storage.read_private(self.config), {"phone": PHONE, "password": PASSWORD})
+        self.assertEqual(storage.read_private(self.cookies), {"_uid": COOKIE})
+        for path, secret in ((self.config, PASSWORD), (self.cookies, COOKIE)):
+            raw = path.read_bytes()
+            self.assertIs(json.loads(raw)["protected"], True)
+            self.assertNotIn(secret.encode(), raw)
+        self.assertEqual(self.account.state()["phone"], "138****1234")
+        with patch.dict(os.environ, CHAOXING_PHONE="13900004321", CHAOXING_PASSWORD="env-demo"):
+            restored = LearningAccount(self.root, Store(self.store.path))
+            restored.restore()
+            self.assertTrue(restored.client.ensure_login().ok)
+            self.assertEqual(restored.client._load_credentials(), (PHONE, PASSWORD))
+            self.assertFalse(restored.state()["usesEnv"])
+            self.assertEqual(restored.state()["phone"], "138****1234")
+            expired = Mock(status_code=302, url=URL_BASE, text="", headers={
+                "Location": "https://passport2.chaoxing.com/login"})
+            with patch.object(requests.Session, "get", return_value=expired):
+                self.assertTrue(restored.client.ensure_login(force=True).ok)
+            self.assertEqual(storage.read_private(self.cookies), {"_uid": COOKIE})
+
+    def test_session_only_replaces_old_password_and_does_not_use_env(self):
+        storage.write_private(self.config, {"phone": "13900004321", "password": "old-example"})
+        self.fake_login()
+        self.assertTrue(self.account.sign_in(PHONE, PASSWORD, False)[0])
+        self.assertFalse(self.config.exists())
+        self.assertEqual(storage.read_private(self.cookies), {"_uid": COOKIE})
+        with patch.dict(os.environ, CHAOXING_PHONE="13900004321", CHAOXING_PASSWORD="env-demo"):
+            restored = LearningAccount(self.root, Store(self.store.path))
+            restored.restore()
+            self.assertTrue(restored.client.ensure_login().ok)
+            self.assertEqual(restored.client._load_credentials(), (None, None))
+            self.assertFalse(restored.state()["usesEnv"])
+            self.assertEqual(restored.state()["phone"], "138****1234")
+
+    def existing_account(self):
+        storage.write_private(self.config, {"phone": "13900004321", "password": "old-example"})
+        storage.write_private(self.cookies, {"_uid": "old-cookie"})
+        self.account.restore()
+        return self.account.client, self.config.read_bytes(), self.cookies.read_bytes()
+
+    def assert_original(self, original):
+        client, config, cookies = original
+        self.assertIs(self.account.client, client)
+        self.assertEqual(self.config.read_bytes(), config)
+        self.assertEqual(self.cookies.read_bytes(), cookies)
+        self.assertEqual(client.session.cookies.get("_uid"), "old-cookie")
+
+    def assert_no_leaks(self, message):
+        for sensitive in (PHONE, PASSWORD, COOKIE, "原始响应"):
+            self.assertNotIn(sensitive, message)
+
+    def test_server_refusal_with_private_body_leaves_original_bytes(self):
+        original = self.existing_account()
+        probe = self.fake_login(success=False)
+        ok, message = self.account.sign_in(PHONE, PASSWORD, True)
+        self.assertFalse(ok)
+        self.assertIn("检查手机号和密码", message)
+        self.assert_no_leaks(message)
+        self.assert_original(original)
+        probe.assert_not_called()
+
+    def test_offline_login_returns_fixed_message_and_leaves_original(self):
+        original = self.existing_account()
+        with patch.object(requests.Session, "post", side_effect=requests.ConnectionError(
+                "原始响应" + PHONE + PASSWORD + COOKIE)):
+            ok, message = self.account.sign_in(PHONE, PASSWORD, False)
+        self.assertFalse(ok)
+        self.assertIn("检查网络", message)
+        self.assert_no_leaks(message)
+        self.assert_original(original)
+
+    def test_login_confirmation_failure_does_not_adopt_candidate(self):
+        original = self.existing_account()
+        self.fake_login(probe_redirect=True)
+        self.assertFalse(self.account.sign_in(PHONE, PASSWORD, True)[0])
+        self.assert_original(original)
+
+    def test_storage_failure_rolls_back_credential_files(self):
+        original = self.existing_account()
+        self.fake_login()
+        with patch.object(self.store, "set_learning_account", side_effect=OSError(PASSWORD)):
+            ok, message = self.account.sign_in(PHONE, PASSWORD, False)
+        self.assertFalse(ok)
+        self.assert_no_leaks(message)
+        self.assert_original(original)
+
+    def test_environment_indicator_mask_and_logout_survive_restart(self):
+        self.existing_account()
+        self.fake_login()
+        with patch.dict(os.environ, CHAOXING_PHONE=PHONE, CHAOXING_PASSWORD=PASSWORD):
+            self.account.restore()
+            client = self.account.client
+            self.assertTrue(self.account.state()["usesEnv"])
+            self.assertTrue(client.ensure_login().ok)
+            self.assertEqual(self.account.state()["phone"], "138****1234")
+            self.assertTrue(self.account.sign_out()[0])
+            self.assertEqual(os.environ["CHAOXING_PASSWORD"], PASSWORD)
+            self.assertFalse(self.cookies.exists())
+            self.assertFalse(self.config.exists())
+            self.assertFalse(client.session.cookies)
+            self.assertEqual(client._load_credentials(), (None, None))
+            restored = LearningAccount(self.root, Store(self.store.path))
+            restored.restore()
+            self.assertFalse(restored.state()["loggedIn"])
+            self.assertFalse(restored.state()["usesEnv"])
+            self.assertTrue(restored.state()["envAvailable"])
+            self.assertFalse(restored.can_sync())
+        self.assertEqual(mask_phone("1234"), "")
+
+    def test_switch_keeps_personal_todos_and_shu_data(self):
+        self.existing_account()
+        self.store.add_custom_todo("虚构的个人待办")
+        self.store.set_shu_exams(("2026", "3"), [{"name": "虚构教务考试"}])
+        self.store.append_timeline({"title": "旧账号私有动态"})
+        self.store.set_notices([{"title": "旧账号通知"}])
+        self.fake_login()
+        self.assertTrue(self.account.sign_in(PHONE, PASSWORD, False)[0])
+        self.assertFalse(self.store.timeline())
+        self.assertFalse(self.store.get_notices())
+        self.assertEqual(self.store.custom_todos()[0]["title"], "虚构的个人待办")
+        self.assertEqual(self.store.get_display_exams()[0]["name"], "虚构教务考试")
+
+    def test_expired_session_without_password_shows_gui_guide(self):
+        self.fake_login()
+        self.assertTrue(self.account.sign_in(PHONE, PASSWORD, False)[0])
+        rejected = Mock(status_code=503)
+        with patch.object(requests.Session, "get", return_value=rejected), \
+                patch.object(requests.Session, "post") as post:
+            self.assertFalse(self.account.client.ensure_login(force=True).ok)
+        post.assert_not_called()
+        self.account.note_sync()
+        self.assertEqual(self.account.state()["message"], LOGIN_GUIDE)
+        self.assertFalse(self.account.state()["loggedIn"])

@@ -415,7 +415,7 @@ class ChaoxingClient:
 
     def __init__(self, config_dir: str | None = None,
                  phone: str | None = None, password: str | None = None,
-                 timeout: float = TIMEOUT):
+                 timeout: float = TIMEOUT, *, load_saved_session: bool = True):
         self.config_dir = os.fspath(config_dir if config_dir is not None else data_root())
         self.config_file = os.path.join(self.config_dir, "config.json")
         self.cookie_file = os.path.join(self.config_dir, "session_cookies.json")
@@ -430,11 +430,11 @@ class ChaoxingClient:
         self._hw_cache: dict[tuple, tuple[float, dict]] = {}  # (courseid, clazzid) → (时刻, 数据)
         self._sched_full_cache: dict | None = None
         self._sched_full_cache_at = 0.0
-        self.session = self._build_session()
+        self.session = self._build_session(load_saved_session)
 
     # ---------------- 会话与登录 ----------------
 
-    def _build_session(self) -> requests.Session:
+    def _build_session(self, load_saved_session: bool = True) -> requests.Session:
         """带 UA、重试策略与本地 cookie 的会话。"""
         s = requests.Session()
         s.headers.update({"User-Agent": UA})
@@ -444,7 +444,7 @@ class ChaoxingClient:
         adapter = HTTPAdapter(max_retries=retry)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
-        if WINDOWS:
+        if WINDOWS and load_saved_session:
             # 有效会话可能很久不触发登录，也要在首次启动时迁移旧配置。
             read_private(self.config_file)
             s.cookies.update(read_private(self.cookie_file))
@@ -503,7 +503,7 @@ class ChaoxingClient:
             return AuthResult(True, "cookie 有效")
         try:
             r = self.session.get(URL_BASE, timeout=self.timeout)
-            if not any(marker in r.url or marker in r.text for marker in LOGIN_MARKERS):
+            if 200 <= r.status_code < 300 and not self._is_login_redirect(r):
                 self._login_checked_at = time.time()
                 self._base_html = r.text   # fetch_courses 要用 fid，别二次请求同页
                 return AuthResult(True, "cookie 有效")

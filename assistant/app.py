@@ -28,7 +28,7 @@ from assistant.paths import ROOT
 
 
 from PySide6.QtCore import (QAbstractNativeEventFilter, Qt, QMetaObject,  # noqa: E402
-                            QThread, QTimer, QUrl, Signal, QObject)
+                            QThread, QTimer, QUrl, Signal, Slot, QObject)
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
@@ -50,7 +50,8 @@ from assistant.ui.desktop import create_desktop, fit_desktop, refresh_shade  # n
 from assistant.ui.detail import load_settings, save_settings  # noqa: E402
 from assistant.ui.detail_bridge import DetailBridge  # noqa: E402
 from assistant.ui.shu import ShuBridge  # noqa: E402
-from xuexitong_mcp.client import ChaoxingClient  # noqa: E402
+from assistant.learning_account import LearningAccount, LOGIN_GUIDE  # noqa: E402
+from assistant.ui.learning_account import LearningAccountBridge  # noqa: E402
 
 log = logging.getLogger("app")
 LOCK_NAME = "xuexitong-assistant-singleton"
@@ -141,41 +142,97 @@ class ScanWorker(QObject):
     scan_state = Signal(bool)             # worker → UI：扫描中（小窗同步图标转）
     toast_request = Signal(str, str, str)  # 标题, 正文, 点击跳转tab（空=不可点）
 
-    def __init__(self, client, store, notifier, settings):
+    startup_trigger = Signal(bool)
+    account_state = Signal(dict)
+    account_done = Signal(dict, bool, str)
+
+    def __init__(self, client, store, notifier, settings, *, account=None):
         super().__init__()
         self.client = client
         self.store = store
         self.notifier = notifier
         self.settings = settings
+        self.account = account
         self.watcher = Watcher(client, store)
         self.engine = ReminderEngine(store, settings)
         self._busy = False
+        self._scanned = False
         self._extra_busy: set[str] = set()   # 手动刷新去重：连点不叠加扫描
         self.stopping = False            # 退出旗标：扫描循环尽快收尾
         # 跨线程信号连接：moveToThread 后这些槽在 worker 线程执行
         self.trigger.connect(self._on_trigger)
+        self.startup_trigger.connect(self._on_startup_trigger)
         self.hw_request.connect(self._on_hw_request)
         self.extras_request.connect(self._on_extras_request)
 
+    @Slot()
+    def restore_account(self) -> None:
+        """在巡检线程加载会话，设置页只接收脱敏状态。"""
+        self.account.restore()
+        self.client = self.watcher.client = self.account.client
+        self.account_state.emit(self.account.state())
+
+    @Slot(str, str, bool)
+    def login_account(self, phone: str, password: str, remember: bool) -> None:
+        ok, message = self.account.sign_in(phone, password, remember)
+        if ok:
+            self.client = self.watcher.client = self.account.client
+            self.watcher.fresh_deadlines = []
+        self.account_done.emit(self.account.state(), ok, message)
+        if ok:
+            self.account.message = ""
+            self.do_scan()
+
+    @Slot()
+    def logout_account(self) -> None:
+        ok, message = self.account.sign_out()
+        if ok:
+            self.watcher.fresh_deadlines = []
+        self.account_done.emit(self.account.state(), ok, message)
+
+    def _can_sync(self) -> bool:
+        return not self.stopping and (self.account is None or self.account.can_sync())
+
+    def _report_login(self) -> None:
+        if self.account:
+            self.account.note_sync()
+            self.account_state.emit(self.account.state())
+
+    @Slot(bool)
+    def _on_startup_trigger(self, full: bool) -> None:
+        if not self._scanned:
+            self.do_scan(full)
+
+    @Slot(bool)
     def _on_trigger(self, full: bool) -> None:
         self.do_scan(full)
 
+    @Slot()
     def _on_hw_request(self) -> None:
+        if not self._can_sync():
+            self.watcher._failed_login()
+            self.hw_ready.emit()
+            return
         try:
             self.watcher.refresh_tasks(stop_check=lambda: self.stopping)
             self.store.save()
         except Exception:
-            log.exception("待办刷新失败")
+            log.warning("待办刷新失败")
             from xuexitong_mcp.tasks import issue
             self.store.set_deadlines([], [issue("同步")])
         finally:
+            self._report_login()
             self.hw_ready.emit()
 
+    @Slot(str)
     def _on_extras_request(self, kind: str) -> None:
         """详情窗手动刷新：worker 线程拉数写缓存，完成后回 UI 重推。
 
         同类请求在跑时直接忽略（任务点逐课查询要十几秒，连点会叠加）。
         """
+        if not self._can_sync():
+            self.extras_ready.emit(kind, False)
+            return
         if kind in self._extra_busy:
             return
         self._extra_busy.add(kind)
@@ -193,26 +250,30 @@ class ScanWorker(QObject):
                 ok = self.watcher.refresh_progress(stop_check=lambda: self.stopping, force=True)
             self.store.save()
         except Exception:
-            log.debug("extras 拉取失败 %s：%s", kind, traceback.format_exc())
+            log.debug("详情数据刷新失败")
             ok = False
         finally:
             self._extra_busy.discard(kind)
+            self._report_login()
         self.extras_ready.emit(kind, ok)
 
     def do_scan(self, full: bool = False) -> None:
         if self._busy:
             log.info("上一轮还没跑完，跳过本次触发")
             return
-        self._busy = True
+        if not self._can_sync():
+            return
+        self._busy = self._scanned = True
         try:
             self._scan(full)
         except Exception:
-            log.error("巡检异常：%s", traceback.format_exc())
+            log.warning("巡检没有完成")
             from xuexitong_mcp.tasks import issue
             self.store.set_deadlines([], [issue("同步")])
             self.hw_ready.emit()
         finally:
             self._busy = False
+            self._report_login()
 
     def _scan(self, full: bool) -> None:
         self.scan_state.emit(True)
@@ -300,14 +361,15 @@ class _ToastRelay(QObject):
     triggered = Signal(str)
 
 
-class App:
+class App(QObject):
     def __init__(self, **kwargs):
+        qapp = QApplication(sys.argv)
+        super().__init__()
         self.settings = load_settings()
         self.store = Store(str(ROOT / "store.json"))
-        self.client = ChaoxingClient()
         self.notifier = Notifier(self.settings)
 
-        self.qapp = QApplication(sys.argv)
+        self.qapp = qapp
         self.qapp.setQuitOnLastWindowClosed(False)
         self.qapp.setApplicationName("学习通小助手")
 
@@ -325,6 +387,8 @@ class App:
         self.shu = ShuBridge(self.store)
         self.shu.scheduleChanged.connect(self._on_schedule_changed)
         self.shu.examsChanged.connect(self._push_extras)
+        self.learning_account = LearningAccountBridge()
+        self.engine.rootContext().setContextProperty("LearningAccount", self.learning_account)
         self.engine.rootContext().setContextProperty("Shu", self.shu)
         self.engine.rootContext().setContextProperty("Bridge", self.bridge)
         self.engine.rootContext().setContextProperty("DBridge",
@@ -354,9 +418,10 @@ class App:
         self.detail_bridge.hwIgnoreRequested.connect(self._on_ignore_hw)
         self.detail_bridge.icsRequested.connect(self._on_export_ics)
         self.worker_thread = QThread()
-        self.worker = ScanWorker(self.client, self.store, self.notifier,
-                                 self.settings)
+        self.worker = ScanWorker(None, self.store, self.notifier, self.settings,
+                                 account=LearningAccount(ROOT, self.store))
         self.worker.moveToThread(self.worker_thread)
+        self.worker_thread.started.connect(self.worker.restore_account)
 
         self._build_tray()
         self._wire()
@@ -386,7 +451,7 @@ class App:
 
     def _push_all(self) -> None:
         try:
-            self._on_snapshot(build_snapshot(self.client, self.store,
+            self._on_snapshot(build_snapshot(None, self.store,
                                              refresh=False))
         except Exception:
             log.debug("首帧推送失败：%s", traceback.format_exc())
@@ -430,7 +495,7 @@ class App:
             self._tick_date = now.date()
             self._week_offset = 0
             self.shu.changed.emit()
-        snap = build_snapshot(self.client, self.store, now, refresh=False)
+        snap = build_snapshot(None, self.store, now, refresh=False)
         self._on_snapshot(snap)
         rows = snap.get("rows", [])
         wrote = False
@@ -580,6 +645,11 @@ class App:
     # ---------- 装配 ----------
 
     def _wire(self) -> None:
+        self.learning_account.login_requested.connect(self.worker.login_account)
+        self.learning_account.logout_requested.connect(self.worker.logout_account)
+        self.worker.account_state.connect(self.learning_account.sync_state)
+        self.worker.account_done.connect(self.learning_account.finish)
+        self.worker.account_done.connect(self._on_account_done)
         self.worker.snapshot_ready.connect(self._on_snapshot)
         # 成员方法槽：接收者上下文在 UI 线程，自动队列连接；
         # 裸 lambda 是直连，会在 worker 线程里碰 GUI 对象
@@ -592,11 +662,19 @@ class App:
         self.worker.extras_ready.connect(self._on_extras_ready)
         self.detail_bridge.hwChanged.connect(self._refresh_desktop)
 
+    @Slot(dict, bool, str)
+    def _on_account_done(self, _state: dict, ok: bool, _message: str) -> None:
+        if ok:
+            self._week_offset = 0
+            self._push_all()
+
+    @Slot(str, bool)
     def _on_extras_ready(self, kind: str, ok: bool) -> None:
         self.detail_bridge.set_refreshing(False)
         self._push_extras()
         self.detail_bridge.settingsApplied.emit(
-            "已刷新" if ok else "刷新失败，稍后再试")
+            "已刷新" if ok else "刷新失败，稍后再试" if self.learning_account.state["loggedIn"]
+            else LOGIN_GUIDE)
 
     def _on_notice_read(self, key: str) -> None:
         self.store.mark_notice_read(key)
@@ -641,7 +719,7 @@ class App:
             except ValueError:
                 pass
         # 启动补跑（延迟 3s 等 UI 稳定；emit 信号让网络 IO 落在 worker 线程）
-        QTimer.singleShot(3000, lambda: self.worker.trigger.emit(need_full))
+        QTimer.singleShot(3000, lambda: self.worker.startup_trigger.emit(need_full))
         log.info("调度就绪：常规 %d 分钟一轮；本次启动将做%s",
                  interval // 60000, "全量扫" if need_full else "常规扫")
 
@@ -745,6 +823,7 @@ class App:
         else:
             self._show_widget()
 
+    @Slot(str, str, str)
     def _on_toast(self, title: str, body: str, tab: str = "") -> None:
         cb = None
         if tab:
@@ -842,6 +921,7 @@ class App:
         self.detail_bridge.set_hw_ignored(hidden)
         self._refresh_desktop()
 
+    @Slot()
     def _on_hw_ready(self) -> None:
         self.detail_bridge.set_refreshing(False)
         self._refresh_ddl()
@@ -908,6 +988,7 @@ class App:
         self.timer.setInterval(interval)
         self.tray.setToolTip("学习通小助手")
 
+    @Slot(dict, bool)
     def _on_snapshot(self, snap: dict, ddl_force: bool = False) -> None:
         self._latest_snapshot = snap
         self.bridge.set_snapshot(snap)

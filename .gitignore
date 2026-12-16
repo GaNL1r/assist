@@ -3,6 +3,7 @@ config.json
 session_cookies.json
 shu_session.json
 .assist-*.tmp
+.assist-account-*/
 
 # Python
 __pycache__/

@@ -91,8 +91,8 @@ def write_private(path: str | Path, value: dict, *, verify: bool = False) -> Non
     _atomic_write(path, payload)
 
 
-def read_private(path: str | Path) -> dict:
-    """首次读取旧版 JSON 时原位迁移。损坏或跨用户密文不能当成空数据。"""
+def read_private(path: str | Path, *, migrate: bool = True) -> dict:
+    """读取私有 JSON，默认原位迁移旧格式，并拒绝损坏或跨用户密文。"""
     path = Path(path)
     try:
         raw = path.read_bytes()
@@ -119,6 +119,6 @@ def read_private(path: str | Path) -> dict:
     # 只迁移能识别的旧账号配置，避免误写工作目录里同名的其他程序配置。
     if path.name == "config.json" and not {"phone", "password"} <= data.keys():
         raise StorageError("config.json 缺少账号字段，请检查 XXT_HOME。原文件已保留。")
-    if WINDOWS:
+    if WINDOWS and migrate:
         write_private(path, data, verify=True)
     return data

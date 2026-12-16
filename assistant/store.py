@@ -70,6 +70,30 @@ class Store:
         with self._lock:
             write_private(self.path, self._data)
 
+    def learning_account(self) -> dict:
+        """读取桌面端的登录偏好和脱敏手机号。"""
+        with self._lock:
+            return dict(self._data.get("learning_account", {}))
+
+    def set_learning_account(self, mode: str, masked_phone: str, *, reset: bool) -> None:
+        """切换账号时清空旧账号的学习通缓存，保留手动待办和教务数据。"""
+        with self._lock:
+            data = dict(self._data)
+            data["learning_account"] = {"mode": mode, "phone": masked_phone}
+            if reset:
+                for key in ("last_scan", "last_full_scan", "seen_exams", "last_read",
+                            "schedule_cache", "exams_cache", "progress_cache", "notices_cache",
+                            "notice_reads", "deadlines_cache", "activities_cache", "hw_ignores"):
+                    data.pop(key, None)
+                data.update(courses={}, seen_notices=[])
+                for key in ("timeline", "pending_silent"):
+                    data[key] = [row for row in data.get(key, []) if row.get("todoId")]
+                data["reminder_state"] = {key: value for key, value in
+                                          data.get("reminder_state", {}).items()
+                                          if key.startswith("todo:")}
+            write_private(self.path, data)
+            self._data = data
+
     # ---------- 巡检基线 ----------
 
     def course_state(self, cid: str, name: str = "") -> dict:

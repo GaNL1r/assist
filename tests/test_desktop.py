@@ -215,14 +215,14 @@ class DesktopWindowTests(unittest.TestCase):
         cls.addClassCleanup(stack.close)
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.dict(os.environ, XXT_HOME=str(home), QT_QPA_PLATFORM="offscreen",
-                                      QT_QUICK_BACKEND="software"))
+                                      QT_QUICK_BACKEND="software",
+                                      CHAOXING_PHONE="", CHAOXING_PASSWORD=""))
         from PySide6.QtCore import QEvent
 
         from assistant import app, ui
         stack.enter_context(patch.object(app, "ROOT", home))
         stack.enter_context(patch.object(ui.detail, "SETTINGS_FILE", str(home / "settings.json")))
         stack.enter_context(patch.object(ui.detail, "set_autostart"))
-        stack.enter_context(patch.object(app, "ChaoxingClient"))
         stack.enter_context(patch.object(app, "Notifier"))
         stack.enter_context(patch.object(app.App, "_register_hotkey"))
         stack.enter_context(patch.object(app.QSystemTrayIcon, "show"))
@@ -473,6 +473,139 @@ class DesktopWindowTests(unittest.TestCase):
                     if not was_visible:
                         details.hide()
         app._refresh_ddl()
+
+    def test_learning_account_form_clears_password_and_confirms_logout(self):
+        from PySide6.QtTest import QTest
+
+        app = self.app
+        bridge = app.learning_account
+        original = bridge.state
+        win = app.detail_win
+        self.app.show_detail("设置")
+        QTest.qWait(240)
+        scroll = self.item("settings-scroll", win)
+        old_y = scroll.property("contentY")
+        state = dict(loggedIn=False, checking=False, phone="", usesEnv=False,
+                     envAvailable=False, message="", hasLocal=False)
+        posted, exited = [], []
+        bridge.login_requested.disconnect(app.worker.login_account)
+        bridge.logout_requested.disconnect(app.worker.logout_account)
+        bridge.login_requested.connect(lambda *args: posted.append(args))
+        bridge.logout_requested.connect(lambda: exited.append(True))
+        try:
+            bridge.finish(state, True, "")
+            scroll.setProperty("contentY", self.item("learning-account-card", win).y() - 8)
+            self.app.qapp.processEvents()
+            self.assertEqual(self.item("learning-account-status", win).property("text"), "未登录")
+            self.click("learning-account-open", win)
+            self.item("learning-phone", win).setProperty("text", "13800001234")
+            password = self.item("learning-password", win)
+            password.setProperty("text", "fake-pass")
+            QTest.qWait(50)
+            self.click("learning-login", win)
+            self.assertEqual(password.property("text"), "")
+            self.assertEqual(posted, [("13800001234", "fake-pass", False)])
+            bridge.finish(dict(state, loggedIn=True, usesEnv=True, envAvailable=True,
+                               phone="138****1234", hasLocal=True), True, "")
+            self.assertEqual(self.item("learning-account-status", win).property("text"), "已登录 · 138****1234")
+            self.assertIn("不会改动系统环境变量", self.item("learning-account-env", win).property("text"))
+            self.assertFalse(password.isVisible())
+            QTest.qWait(50)
+            self.click("learning-account-exit", win)
+            self.assertFalse(exited)
+            self.assertEqual(self.item("learning-account-exit", win).property("text"), "确认退出")
+            self.click("learning-account-exit", win)
+            self.assertEqual(exited, [True])
+        finally:
+            bridge.login_requested.disconnect()
+            bridge.logout_requested.disconnect()
+            bridge.login_requested.connect(app.worker.login_account)
+            bridge.logout_requested.connect(app.worker.logout_account)
+            bridge._update(**original)
+            scroll.setProperty("contentY", old_y)
+            win.hide()
+
+    def test_learning_account_login_is_serialized_with_scan(self):
+        import threading
+        import requests
+        from PySide6.QtCore import QThread
+        from PySide6.QtTest import QTest
+
+        from assistant.app import ScanWorker
+        from assistant.learning_account import LearningAccount
+        from assistant.ui.learning_account import LearningAccountBridge
+        from assistant.watcher import Watcher
+        from xuexitong_mcp.storage import write_private
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            store = Store(str(root / "store.json"))
+            write_private(root / "session_cookies.json", {"_uid": "old-test-cookie"})
+            account = LearningAccount(root, store)
+            bridge = LearningAccountBridge()
+            worker = ScanWorker(None, store, Mock(), {}, account=account)
+            thread = QThread()
+            worker.moveToThread(thread)
+            thread.started.connect(worker.restore_account)
+            bridge.login_requested.connect(worker.login_account)
+            worker.account_state.connect(bridge.sync_state)
+            worker.account_done.connect(bridge.finish)
+            events = []
+            started = threading.Event()
+            release = threading.Event()
+            finished = threading.Event()
+            ui_id = threading.get_ident()
+
+            def scan(watcher, **_kwargs):
+                current = watcher.client.session.cookies.get("_uid")
+                events.append(("scan", current, threading.get_ident()))
+                if current == "old-test-cookie":
+                    started.set()
+                    release.wait(timeout=3)
+                    events.append(("scan end", current, threading.get_ident()))
+                else:
+                    finished.set()
+                return []
+
+            def post(session, *_args, **_kwargs):
+                events.append(("login", session.cookies.get("_uid"), threading.get_ident()))
+                session.cookies.set("_uid", "new-test-cookie", domain=".chaoxing.com")
+                return Mock(json=lambda: {"status": True})
+
+            with patch.object(Watcher, "scan_once", autospec=True, side_effect=scan), \
+                    patch.object(requests.Session, "post", autospec=True, side_effect=post), \
+                    patch.object(requests.Session, "get", return_value=Mock(
+                        status_code=200, url="https://i.chaoxing.com/base", text="示例", headers={})):
+                thread.start()
+                try:
+                    for _ in range(100):
+                        if bridge.state["ready"]:
+                            break
+                        QTest.qWait(10)
+                    self.assertTrue(bridge.state["ready"])
+                    worker.trigger.emit(False)
+                    self.assertTrue(started.wait(timeout=2))
+                    bridge.login("13800001234", "fake-pass", False)
+                    QTest.qWait(30)
+                    self.assertTrue(bridge.state["busy"])
+                    self.assertEqual([event[0] for event in events], ["scan"])
+                    release.set()
+                    self.assertTrue(finished.wait(timeout=2))
+                    for _ in range(100):
+                        if bridge.state["loggedIn"]:
+                            break
+                        QTest.qWait(10)
+                    self.assertTrue(bridge.state["loggedIn"])
+                    self.assertEqual([(step, cookie) for step, cookie, _ in events], [
+                        ("scan", "old-test-cookie"), ("scan end", "old-test-cookie"),
+                        ("login", None), ("scan", "new-test-cookie")])
+                    worker_ids = {ident for _, _, ident in events}
+                    self.assertEqual(len(worker_ids), 1)
+                    self.assertNotIn(ui_id, worker_ids)
+                finally:
+                    release.set()
+                    thread.quit()
+                    self.assertTrue(thread.wait(5000))
 
     def test_shu_settings_has_atrust_guide_and_offline_import(self):
         from PySide6.QtTest import QTest

@@ -166,7 +166,7 @@ class Watcher:
         """登录失败时保留上次待办，提醒用户重新同步。"""
         self.fresh_deadlines = []
         log.warning("登录失败，保留上次待办")
-        problems = [issue("登录")]
+        problems = [issue("登录", reason="请到「详情 → 设置 → 学习通账号」登录")]
         self.store.set_deadlines([], problems)
         self.store.set_exams([], problems)
         self.store.set_progress([], problems)
