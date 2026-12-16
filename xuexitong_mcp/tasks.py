@@ -119,6 +119,7 @@ def task_board(
     *,
     links=False,
     activities=(),
+    custom_todos=None,
 ) -> dict:
     """按截止或开考时间排待办，截止未知及逾期项目保留在末尾。"""
     now = now or datetime.now()
@@ -126,6 +127,8 @@ def task_board(
     seen = set()
     problems = list(issues)
     counts = {"作业": 0, "考试": 0, "任务点": 0, "活动": 0}
+    if custom_todos is not None:
+        counts["待办"] = 0
     points = 0
 
     def add(kind, row, title, due, status, identity):
@@ -146,11 +149,16 @@ def task_board(
         }
         if kind == "活动":
             entry["source"] = row["source"]
+        if kind == "待办":
+            entry.update(source="手动", todoId=row["id"])
         if links and kind == "作业":
             entry.update(url=row.get("url", ""), courseUrl=row.get("courseUrl", ""))
         items.append(entry)
         return True
 
+    for row in custom_todos or ():
+        if not row["done"]:
+            add("待办", row, row["title"], _date(row["deadline"]), "", row["id"])
     for row in homework:
         if row.get("done"):
             continue

@@ -18,22 +18,25 @@ class DetailBridge(QObject):
     refreshingChanged = Signal()      # 手动刷新进行中（⟳ 旋转反馈）
     hwOpenRequested = Signal(str, str, str)   # url, course, title → app
     hwIgnoreRequested = Signal(str, str, str)  # course, title, url → app
-    unignoreRequested = Signal()
     icsRequested = Signal()                   # 导出课表 .ics → app
     ignoredChanged = Signal()
+    taskMessageChanged = Signal()
 
     def __init__(self, parent=None, settings=None, save_cb=None,
                  refresh_hw_cb=None, refresh_extra_cb=None,
-                 notice_read_cb=None):
+                 notice_read_cb=None, task_edit_cb=None):
         super().__init__(parent)
         self._settings = dict(settings or {})
         self._save_cb = save_cb or (lambda d: None)
         self._refresh_hw_cb = refresh_hw_cb or (lambda: None)
         self._refresh_extra_cb = refresh_extra_cb or (lambda k: None)
         self._notice_read_cb = notice_read_cb or (lambda k: None)
+        self._task_edit_cb = task_edit_cb or (lambda *_: "")
+        self._task_message = ""
         self._timeline: list = []
         self._board = {"items": [], "total": 0, "complete": False, "urgent": 0,
-                       "counts": {"作业": 0, "考试": 0, "任务点": 0, "活动": 0}, "points_left": 0,
+                       "counts": {"作业": 0, "考试": 0, "任务点": 0, "活动": 0, "待办": 0}, "points_left": 0,
+                       "completedTodos": [], "expiredHomework": 0,
                        "warning": "正在读取待办…", "issues": []}
         self._exams: list = []
         self._notices: list = []
@@ -161,6 +164,33 @@ class DetailBridge(QObject):
     def markNoticeRead(self, key: str) -> None:
         self._notice_read_cb(str(key))
 
+    @Property(str, notify=taskMessageChanged)
+    def taskMessage(self):
+        return self._task_message
+
+    def _edit_task(self, action, *args):
+        message = self._task_edit_cb(action, *args) if action else ""
+        if self._task_message != message:
+            self._task_message = message
+            self.taskMessageChanged.emit()
+
+    @Slot(str, str, str, result=str)
+    def addTodo(self, title, course, deadline):
+        self._edit_task("")
+        return self._task_edit_cb("add", title, course, deadline)
+
+    @Slot(str, bool)
+    def setTodoDone(self, todo_id, done):
+        self._edit_task("done", todo_id, done)
+
+    @Slot(str)
+    def deleteTodo(self, todo_id):
+        self._edit_task("delete", todo_id)
+
+    @Slot()
+    def hideExpiredHomework(self):
+        self._edit_task("hide")
+
     @Slot(str, str, str)
     def openHw(self, url: str, course: str, title: str) -> None:
         self.hwOpenRequested.emit(url, course, title)
@@ -171,7 +201,7 @@ class DetailBridge(QObject):
 
     @Slot()
     def unignoreAll(self) -> None:
-        self.unignoreRequested.emit()
+        self._edit_task("restore")
 
     @Slot()
     def exportIcs(self) -> None:

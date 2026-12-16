@@ -453,11 +453,11 @@ Window {
                             model: taskHeader.results
                             delegate: Rectangle {
                                 id: hwCard
-                                width: hwCol.width; height: 64
+                                width: hwCol.width; height: modelData.todoId ? 76 : 64
                                 radius: Ui.Theme.radiusLg
                                 color: "#FFFFFF"
                                 opacity: (modelData.urgency === "expired"
-                                          || modelData.urgency === "unknown") ? 0.62 : 1
+                                          || (modelData.urgency === "unknown" && !modelData.todoId)) ? 0.62 : 1
                                 readonly property color urgencyColor:
                                     modelData.urgency === "high" ? Ui.Theme.danger
                                     : modelData.urgency === "mid" ? Ui.Theme.warn
@@ -564,6 +564,7 @@ Window {
                                         font.family: Ui.Theme.fontFamily
                                     }
                                     Text {
+                                        visible: !modelData.todoId || modelData.urgency !== "unknown"
                                         text: modelData.remainText
                                         color: modelData.urgency === "high" ? Ui.Theme.danger
                                                : modelData.urgency === "mid" ? Ui.Theme.warn
@@ -571,11 +572,16 @@ Window {
                                         font.pixelSize: Ui.Theme.fsSub; font.weight: Font.Medium
                                         font.family: Ui.Theme.fontFamily
                                     }
+                                    TodoActions {
+                                        visible: !!modelData.todoId
+                                        todoId: modelData.todoId || ""
+                                    }
                                 }
                             }
                         }
                         // 忽略恢复条（有隐藏才出现；沉底，别挡新作业；轨色信息条）
                         Rectangle {
+                            objectName: "todo-restore"
                             visible: DBridge.hwIgnored > 0
                             width: parent.width; height: 34; radius: Ui.Theme.radiusSm
                             color: Ui.Theme.track

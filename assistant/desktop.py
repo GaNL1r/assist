@@ -47,5 +47,9 @@ def desktop_view(snap: dict, board: dict, schedule: dict, *, private: bool = Fal
         result["lesson"] = _course(snap, schedule, now)
         fields = ("title", "course", "kind", "source", "status", "deadlineLabel", "remainText",
                   "urgent", "urgency", "stale")
-        result["items"] = [{key: row[key] for key in fields} for row in board["items"]]
+        for row in board["items"]:
+            item = {key: row[key] for key in fields}
+            if row.get("todoId"):
+                item["todoId"] = row["todoId"]
+            result["items"].append(item)
     return result

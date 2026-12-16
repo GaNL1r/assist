@@ -7,18 +7,32 @@ Column {
     id: panel
     property bool compact: false
     property int choice: 0
+    property bool creating: false
+    property bool showCompleted: false
     property bool showSearch: false
+    property string inputError: ""
     readonly property var board: DBridge.board
-    readonly property var labels: ["全部", "作业", "考试", "任务点", "活动", "24h"]
+    readonly property var labels: ["全部", "作业", "考试", "任务点", "活动", "手动", "24h"]
     readonly property var counts: [board.total, board.counts["作业"], board.counts["考试"],
-                                   board.counts["任务点"], board.counts["活动"], board.urgent]
+                                   board.counts["任务点"], board.counts["活动"], board.counts["待办"] || 0, board.urgent]
     readonly property var results: {
         const query = search.text.trim().toLowerCase()
         return board.items.filter(r => {
-            if (choice === 5 && !r.urgent) return false
+            if (choice === 6 && !r.urgent) return false
+            if (choice === 5 && r.kind !== "待办") return false
             if (choice > 0 && choice < 5 && r.kind !== labels[choice]) return false
             return !query || (r.course + " " + r.title).toLowerCase().includes(query)
         })
+    }
+    function submitTodo() {
+        inputError = DBridge.addTodo(todoTitle.text, todoCourse.text, todoDeadline.text)
+        if (inputError) return
+        todoTitle.clear()
+        todoCourse.clear()
+        todoDeadline.clear()
+        search.clear()
+        choice = 0
+        creating = false
     }
     spacing: 8
     Item {
@@ -39,6 +53,22 @@ Column {
     Flow {
         width: panel.width; spacing: 6
         TaskButton {
+            objectName: "todo-new"
+            primary: true
+            text: panel.creating ? "收起表单" : "+ 新建待办"
+            onClicked: {
+                panel.creating = !panel.creating
+                panel.inputError = ""
+                if (panel.creating) todoTitle.forceActiveFocus()
+            }
+        }
+        TaskButton {
+            objectName: "hide-expired-homework"
+            visible: (panel.board.expiredHomework || 0) > 0
+            text: "隐藏已过期作业"
+            onClicked: DBridge.hideExpiredHomework()
+        }
+        TaskButton {
             visible: panel.compact
             text: panel.showSearch ? "收起搜索" : "搜索"
             onClicked: {
@@ -47,6 +77,56 @@ Column {
                 else search.clear()
             }
         }
+    }
+    Rectangle {
+        objectName: "todo-form"
+        visible: panel.creating
+        width: panel.width; height: form.height + 16
+        radius: Ui.Theme.radiusMd; color: Ui.Theme.card
+        Column {
+            id: form
+            x: 8; y: 8; width: parent.width - 16; spacing: 6
+            TodoField {
+                id: todoTitle
+                objectName: "todo-title"
+                width: form.width; maximumLength: 120
+                placeholderText: "标题（必填）"
+            }
+            Row {
+                width: form.width; spacing: 6
+                TodoField {
+                    id: todoDeadline
+                    objectName: "todo-deadline"
+                    width: Math.floor((form.width - 6) * 0.59); maximumLength: 24
+                    placeholderText: "截止时间（选填）"
+                }
+                TodoField {
+                    id: todoCourse
+                    objectName: "todo-course"
+                    width: form.width - todoDeadline.width - 6; maximumLength: 40
+                    placeholderText: "课程 / 标签（选填）"
+                }
+            }
+            Text {
+                width: form.width
+                text: panel.inputError || "时间例：2026-12-20 23:59，或只填日期"
+                textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere
+                color: panel.inputError ? Ui.Theme.danger : Ui.Theme.fg2
+                font.family: Ui.Theme.fontFamily; font.pixelSize: Ui.Theme.fsCap
+                objectName: "todo-form-hint"
+            }
+            TaskButton {
+                objectName: "todo-save"
+                text: "添加待办"; primary: true
+                onClicked: panel.submitTodo()
+            }
+        }
+    }
+    Text {
+        visible: DBridge.taskMessage.length > 0
+        width: panel.width
+        text: DBridge.taskMessage; textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere
+        color: Ui.Theme.danger; font.family: Ui.Theme.fontFamily; font.pixelSize: Ui.Theme.fsSub
     }
     Rectangle {
         id: note
@@ -91,7 +171,7 @@ Column {
             delegate: Rectangle {
                 required property int index
                 required property string modelData
-                width: (panel.width - 20) / 6; height: 27; radius: Ui.Theme.radiusSm
+                width: (panel.width - 24) / 7; height: 27; radius: Ui.Theme.radiusSm
                 color: panel.choice === index ? Ui.Theme.primary : Ui.Theme.card
                 Text {
                     anchors.fill: parent
@@ -119,6 +199,33 @@ Column {
             border.color: search.activeFocus ? Ui.Theme.primaryBorder : "transparent"
         }
     }
+    TaskButton {
+        readonly property int completedCount: (panel.board.completedTodos || []).length
+        objectName: "todo-completed"
+        visible: completedCount > 0
+        text: (panel.showCompleted ? "收起已完成" : "已完成") + " · " + completedCount + " 项"
+        onClicked: panel.showCompleted = !panel.showCompleted
+    }
+    Repeater {
+        model: panel.showCompleted ? panel.board.completedTodos || [] : []
+        delegate: Rectangle {
+            required property var modelData
+            width: panel.width; height: 35
+            radius: Ui.Theme.radiusSm; color: Ui.Theme.card
+            Text {
+                x: 8; anchors.verticalCenter: parent.verticalCenter
+                width: completedActions.x - x - 6
+                text: modelData.title; textFormat: Text.PlainText; elide: Text.ElideRight
+                color: Ui.Theme.fg2; font.family: Ui.Theme.fontFamily; font.pixelSize: Ui.Theme.fsSub
+            }
+            TodoActions {
+                id: completedActions
+                anchors.right: parent.right; anchors.rightMargin: 6
+                anchors.verticalCenter: parent.verticalCenter
+                todoId: modelData.id; done: true
+            }
+        }
+    }
     Text {
         visible: panel.results.length === 0 && panel.board.total > 0
         width: parent.width; height: 32; horizontalAlignment: Text.AlignHCenter
@@ -142,5 +249,16 @@ Column {
             font.family: Ui.Theme.fontFamily; font.pixelSize: Ui.Theme.fsSub
             horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
         }
+    }
+    component TodoField: TextField {
+        id: field
+        height: 29; leftPadding: 8; rightPadding: 6; selectByMouse: true
+        font.family: Ui.Theme.fontFamily; font.pixelSize: Ui.Theme.fsSub
+        color: Ui.Theme.fg; placeholderTextColor: Ui.Theme.fg2
+        background: Rectangle {
+            radius: Ui.Theme.radiusSm; color: Ui.Theme.track
+            border.color: field.activeFocus ? Ui.Theme.primaryBorder : "transparent"
+        }
+        onAccepted: panel.submitTodo()
     }
 }

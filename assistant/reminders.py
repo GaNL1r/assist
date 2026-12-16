@@ -83,11 +83,19 @@ class ReminderEngine:
                    "url": hw.get("url", ""), "detail": "",
                    "tag": "截止", "priority": "high",
                    "reason": key}
+            if hw.get("todoId"):
+                evt.update(todoId=hw["todoId"], tag="待办")
             evt["silent"] = dnd or in_class   # 免打扰/上课中 → 只进时间线
             evt["text"] = tpl.format(course=hw.get("course", ""),
                                      title=hw.get("title", ""))
             fired.append(evt)
         return fired
+
+    def check_custom(self, rows: list[dict], now: datetime | None = None) -> list[dict]:
+        """用本地待办的截止时间运行同一套提醒规则。"""
+        items = [dict(todo, deadline_dt=datetime.fromisoformat(todo["deadline"]), todoId=todo["id"])
+                 for todo in self.store.custom_todos() if not todo["done"] and todo["deadline"]]
+        return self.check({"items": items}, rows, now)
 
     # ---------- 预备铃（Class Widgets 明星功能：上课前 N 分钟提醒） ----------
 
@@ -139,4 +147,6 @@ class ReminderEngine:
 
     @staticmethod
     def _hw_id(hw: dict) -> str:
+        if hw.get("todoId"):
+            return f"todo:{hw['todoId']}"
         return f"{hw.get('course', '')}|{hw.get('title', '')}"

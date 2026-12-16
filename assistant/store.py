@@ -23,7 +23,9 @@
   ]
 }
 """
+import re
 import threading
+from uuid import uuid4
 from datetime import date, datetime
 
 from xuexitong_mcp.storage import read_private, write_private
@@ -33,6 +35,20 @@ TIMELINE_CAP = 500
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _todo_deadline(value: str) -> str:
+    """把待办截止时间统一为本地 ISO 时间，单填日期时用当天 23:59。"""
+    if not value:
+        return ""
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            value += " 23:59"
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T](?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            return datetime.fromisoformat(value).isoformat(timespec="minutes")
+    except ValueError:
+        pass
+    raise ValueError("截止时间请填 YYYY-MM-DD 或 YYYY-MM-DD HH:MM。")
 
 
 class Store:
@@ -479,6 +495,61 @@ class Store:
             cache = self._data.get("deadlines_cache") or {}
         return list(cache.get("items", []))
 
+    # ---------- 个人待办 ----------
+
+    def custom_todos(self) -> list[dict]:
+        """返回手动待办副本，供提醒和各界面读取。"""
+        with self._lock:
+            return [dict(row) for row in self._data.get("custom_todos", [])]
+
+    def _save_fields_locked(self, **fields) -> None:
+        """在锁内先写磁盘，保存失败时保留原状态。"""
+        write_private(self.path, {**self._data, **fields})
+        self._data.update(fields)
+
+    def add_custom_todo(self, title: str, course: str = "", deadline: str = "") -> str:
+        """校验并保存一条待办，返回用于完成、删除和提醒的唯一编号。"""
+        title, course = title.strip(), course.strip() or "个人"
+        if not title or len(title) > 120 or re.search(r"[\x00-\x1f\x7f\u2028\u2029]", title):
+            raise ValueError("标题必填，请写成一行，最多 120 字。")
+        if len(course) > 40 or re.search(r"[\x00-\x1f\x7f\u2028\u2029]", course):
+            raise ValueError("课程或标签请写成一行，最多 40 字。")
+        row = {"id": uuid4().hex, "title": title, "course": course,
+               "deadline": _todo_deadline(deadline.strip()), "done": False,
+               "created_at": _now_iso()}
+        with self._lock:
+            self._save_fields_locked(custom_todos=[*self._data.get("custom_todos", []), row])
+        return row["id"]
+
+    def set_custom_todo_done(self, todo_id: str, done: bool) -> bool:
+        """按编号保存完成状态，相同状态可重复提交。"""
+        with self._lock:
+            rows = self._data.get("custom_todos", [])
+            for index, row in enumerate(rows):
+                if row["id"] == todo_id:
+                    if row["done"] != done:
+                        updated = list(rows)
+                        updated[index] = dict(row, done=bool(done))
+                        if done:
+                            self._save_fields_locked(custom_todos=updated, pending_silent=self._pending_without(todo_id))
+                        else:
+                            self._save_fields_locked(custom_todos=updated)
+                    return True
+            return False
+
+    def delete_custom_todo(self, todo_id: str) -> bool:
+        """删除指定待办并清理它的提醒里程碑。"""
+        with self._lock:
+            rows = self._data.get("custom_todos", [])
+            updated = [row for row in rows if row["id"] != todo_id]
+            if len(updated) == len(rows):
+                return False
+            reminders = dict(self._data.get("reminder_state", {}))
+            reminders.pop(f"todo:{todo_id}", None)
+            self._save_fields_locked(custom_todos=updated, reminder_state=reminders,
+                                     pending_silent=self._pending_without(todo_id))
+            return True
+
     # ---------- 作业忽略（"已线下交/不打算交"的手动排除） ----------
 
     @staticmethod
@@ -492,7 +563,6 @@ class Store:
             k = self.hw_key(course, title, url)
             if k not in ig:
                 ig.append(k)
-            del ig[:-200]
 
     @classmethod
     def hw_is_ignored(cls, row: dict, ignores: set[str]) -> bool:
@@ -501,11 +571,36 @@ class Store:
         return (cls.hw_key(course, title, row.get("url", "")) in ignores
                 or cls.hw_key(course, title) in ignores)
 
+    def ignore_expired_hw(self, now: datetime | None = None) -> int:
+        """把缓存里已过截止且未被隐藏的作业一次写入忽略名单。"""
+        now = now or datetime.now()
+        with self._lock:
+            ignores = list(self._data.get("hw_ignores", []))
+            ignored = set(ignores)
+            before = len(ignores)
+            for row in (self._data.get("deadlines_cache") or {}).get("items", []):
+                if row.get("done") or self.hw_is_ignored(row, ignored):
+                    continue
+                try:
+                    deadline = datetime.fromisoformat(row.get("deadline_iso") or "")
+                    if deadline.tzinfo is not None:
+                        deadline = deadline.astimezone().replace(tzinfo=None)
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if deadline < now:
+                    key = self.hw_key(row["course"], row["title"], row.get("url", ""))
+                    ignores.append(key)
+                    ignored.add(key)
+            if len(ignores) != before:
+                self._save_fields_locked(hw_ignores=ignores)
+            return len(ignores) - before
+
     def unignore_hw_all(self) -> int:
         """清空忽略名单，返回清掉几条。"""
         with self._lock:
             n = len(self._data.get("hw_ignores", []))
-            self._data["hw_ignores"] = []
+            if n:
+                self._save_fields_locked(hw_ignores=[])
             return n
 
     def hw_ignores(self) -> list[str]:
@@ -537,12 +632,25 @@ class Store:
             if len(q) < 20:
                 q.append(dict(evt))
 
-    def pop_pending(self) -> list[dict]:
-        """取走全部待补弹事件。"""
+    def _pending_without(self, todo_id: str) -> list[dict]:
+        """在锁内移除已完成或删除待办的补弹。"""
+        return [row for row in self._data.get("pending_silent", []) if row.get("todoId") != todo_id]
+
+    def pop_pending(self, now: datetime | None = None, *, include_custom: bool = True) -> list[dict]:
+        """取走仍有效的待补弹事件。"""
+        now_iso = (now or datetime.now()).isoformat(timespec="minutes")
         with self._lock:
             pending = self._data.get("pending_silent", [])
+            if not include_custom:
+                self._data["pending_silent"] = [row for row in pending if "todoId" in row]
+                ignored = set(self._data.get("hw_ignores", []))
+                return [row for row in pending if "todoId" not in row and not self.hw_is_ignored(row, ignored)]
             self._data["pending_silent"] = []
-            return pending
+            active = {row["id"] for row in self._data.get("custom_todos", [])
+                      if not row["done"] and row["deadline"] > now_iso}
+            ignored = set(self._data.get("hw_ignores", []))
+            return [row for row in pending if (row["todoId"] in active if "todoId" in row
+                                               else not self.hw_is_ignored(row, ignored))]
 
     def timeline(self, limit: int = 100) -> list[dict]:
         # 按事件自身时间倒排（通知事件带 sendTime 后，插入序≠时间序）。

@@ -268,7 +268,7 @@ class ScanWorker(QObject):
                 self.toast_request.emit("截止提醒", "\n".join(remind_msgs[:4]),
                                         "作业")
             if not still_silent:
-                pending = [row for row in self.store.pop_pending() if not self.store.hw_is_ignored(row, ig)]
+                pending = self.store.pop_pending(now, include_custom=False)
                 if pending:
                     body = "\n".join(p.get("text", "") for p in pending[:4])
                     if body:
@@ -319,7 +319,7 @@ class App:
             save_cb=self._save_detail_settings,
             refresh_hw_cb=lambda: self.worker.hw_request.emit(),
             refresh_extra_cb=lambda k: self.worker.extras_request.emit(k),
-            notice_read_cb=self._on_notice_read)
+            notice_read_cb=self._on_notice_read, task_edit_cb=self._edit_task)
         self.engine = QQmlApplicationEngine()
         self.engine.addImportPath(str(QML_DIR))
         self.shu = ShuBridge(self.store)
@@ -352,7 +352,6 @@ class App:
         self.bridge.hwIgnoreRequested.connect(self._on_ignore_hw)
         self.detail_bridge.hwOpenRequested.connect(self._on_open_hw)
         self.detail_bridge.hwIgnoreRequested.connect(self._on_ignore_hw)
-        self.detail_bridge.unignoreRequested.connect(self._on_unignore_all)
         self.detail_bridge.icsRequested.connect(self._on_export_ics)
         self.worker_thread = QThread()
         self.worker = ScanWorker(self.client, self.store, self.notifier,
@@ -443,11 +442,26 @@ class App:
                 wrote = True
         except Exception:
             log.debug("预备铃跳过：%s", traceback.format_exc())
+        try:
+            reminders = self.classup_engine.check_custom(rows, now)
+            ready = []
+            for event in reminders:
+                self.store.append_timeline(event)
+                if event["silent"]:
+                    self.store.push_pending(event)
+                else:
+                    ready.append(event["text"])
+            if ready:
+                self.notifier.toast_text("待办截止提醒", "\n".join(ready[:4]))
+            if reminders:
+                self.bridge.set_events(self.store.timeline(20))
+                self.detail_bridge.set_timeline(self.store.timeline(60))
+                wrote = True
+        except Exception:
+            log.debug("手动待办提醒跳过")
         # 出免打扰或下课后补弹，没有课表也会上报。
         if not in_class_now(rows, now) and not in_dnd(now, self.settings.get("dnd", "23:00-07:30")):
-            pending = self.store.pop_pending()
-            ignored = set(self.store.hw_ignores())
-            pending = [row for row in pending if not self.store.hw_is_ignored(row, ignored)]
+            pending = self.store.pop_pending(now)
             if pending:
                 body = "\n".join(p.get("text", "") for p in pending[:4])
                 self.notifier.toast_text("补个截止提醒", body)
@@ -768,9 +782,21 @@ class App:
         self.notifier.toast_text("已从看板隐藏", "详情窗作业页底部可全部恢复")
 
     def _on_unignore_all(self) -> None:
-        self.store.unignore_hw_all()
-        self.store.save()
+        self._edit_task("restore")
+
+    def _edit_task(self, action: str, *args) -> str:
+        """保存本地待办或清理结果，并刷新所有窗口。"""
+        operations = {"add": self.store.add_custom_todo, "done": self.store.set_custom_todo_done,
+                      "delete": self.store.delete_custom_todo, "hide": self.store.ignore_expired_hw,
+                      "restore": self.store.unignore_hw_all}
+        try:
+            operations[action](*args)
+        except ValueError as exc:
+            return str(exc)
+        except (OSError, RuntimeError):
+            return "没能保存这次更改，请检查数据目录后再试。"
         self._refresh_ddl()
+        return ""
 
     def _on_export_ics(self) -> None:
         """课表缓存 → .ics（手机日历导入；复用协议层 build_ics）。"""
@@ -807,7 +833,7 @@ class App:
 
     def _refresh_ddl(self, *, force=True) -> None:
         board = task_view(self.store)
-        rows = [row for row in board["items"] if row["kind"] == "作业"]
+        rows = [row for row in board["items"] if row["kind"] in ("作业", "待办")]
         self.bridge.set_ddl(rows, force=force)
         self.detail_bridge.set_board(board)
         ignores = set(self.store.hw_ignores())

@@ -140,6 +140,7 @@ Item {
                                 width: parent.width - 58 - 22
                                 Text {
                                     width: parent.width
+                                    textFormat: Text.PlainText
                                     text: modelData.course
                                     color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsCap
                                     font.family: Ui.Theme.fontFamily
@@ -147,6 +148,7 @@ Item {
                                 }
                                 Text {
                                     width: parent.width
+                                    textFormat: Text.PlainText
                                     text: modelData.title
                                     color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsSub
                                     font.family: Ui.Theme.fontFamily

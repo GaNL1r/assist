@@ -154,9 +154,9 @@ class Bridge(QObject):
         # 只比稳定字段：remainText 分钟级抖动不该重建整个列表（每分钟闪烁）；
         # force=True（每轮检查后）无条件重发，让剩余时间低频刷新
         key = [(r.get("course"), r.get("title"),
-                r.get("deadlineLabel"), r.get("urgency")) for r in rows]
+                r.get("deadlineLabel"), r.get("urgency"), r.get("todoId")) for r in rows]
         old_key = [(r.get("course"), r.get("title"),
-                    r.get("deadlineLabel"), r.get("urgency")) for r in self._ddl]
+                    r.get("deadlineLabel"), r.get("urgency"), r.get("todoId")) for r in self._ddl]
         if force or key != old_key:
             self._ddl = rows
             self.ddlChanged.emit()

@@ -341,10 +341,10 @@ Window {
                     required property var modelData
                     required property int index
                     readonly property var row: modelData
-                    readonly property string key: JSON.stringify([row.kind, row.course, row.title, row.deadlineLabel, index])
+                    readonly property string key: row.todoId || JSON.stringify([row.kind, row.course, row.title, row.deadlineLabel, index])
                     readonly property bool expanded: root.expandedKey === key
-                    readonly property int kind: ["作业", "考试", "活动", "任务点"].indexOf(row.kind)
-                    readonly property color accent: [root.peach, "#E0CCFF", root.amber, "#D5E2FF"][kind]
+                    readonly property int kind: ["作业", "考试", "活动", "任务点", "待办"].indexOf(row.kind)
+                    readonly property color accent: [root.peach, "#E0CCFF", root.amber, "#D5E2FF", Ui.Theme.primary][kind]
                     width: tasks.width; height: expanded ? 73 + full.implicitHeight : 65
                     radius: 10; color: pointer.containsMouse || expanded ? "#12FFFFFF" : "transparent"
                     Rectangle { visible: task.index > 0; width: parent.width; height: 1; color: "#22FFF4ED" }
@@ -356,7 +356,8 @@ Window {
                             path: ["M5 3 H14 L19 8 V21 H5 Z M14 3 V8 H19 M9 12 H15 M9 16 H13",
                                    "M2 9 L12 4 L22 9 L12 14 Z M6 11 V17 Q12 21 18 17 V11 M22 9 V16",
                                    "M3 7 L12 3 L21 7 L12 11 Z M3 7 V17 L12 21 L21 17 V7 M12 11 V21",
-                                   "M3 6 L5 8 L8 4 M12 6 H21 M3 13 L5 15 L8 11 M12 13 H21 M4 20 H6 M12 20 H21"][task.kind]
+                                   "M3 6 L5 8 L8 4 M12 6 H21 M3 13 L5 15 L8 11 M12 13 H21 M4 20 H6 M12 20 H21",
+                                   "M5 3 H19 V21 H5 Z M8 12 L11 15 L16 9"][task.kind]
                         }
                     }
                     Copy {

@@ -38,12 +38,12 @@ Item {
                 model: taskHeader.results
                 delegate: Rectangle {
                     id: hwCard
-                    width: col.width; height: 56
+                    width: col.width; height: modelData.todoId ? 68 : 56
                     radius: Ui.Theme.radiusLg
                     // 已过期/截止未知沉底且淡化：它们不是"待办"
                     readonly property real endOpacity:
                         (modelData.urgency === "expired"
-                         || modelData.urgency === "unknown") ? 0.62 : 1
+                         || (modelData.urgency === "unknown" && !modelData.todoId)) ? 0.62 : 1
                     color: "#FFFFFF"
                     readonly property color urgencyColor:
                         modelData.urgency === "high" ? Ui.Theme.danger
@@ -113,21 +113,28 @@ Item {
                         id: rightInfo
                         anchors.right: parent.right; anchors.rightMargin: 10
                         anchors.verticalCenter: parent.verticalCenter; spacing: 3
-                        width: 91
+                        width: modelData.todoId ? Math.max(todoActions.width, 86) : 91
                         Text {
                             text: modelData.deadlineLabel
                             color: Ui.Theme.fg2; font.pixelSize: Ui.Theme.fsSub
                             font.family: Ui.Theme.fontFamily
                         }
                         Text {
+                            visible: !modelData.todoId || modelData.urgency !== "unknown"
                             text: modelData.remainText
                             color: hwCard.urgencyColor
                             font.pixelSize: Ui.Theme.fsSub; font.weight: Font.Medium
                             font.family: Ui.Theme.fontFamily
                         }
+                        TodoActions {
+                            id: todoActions
+                            visible: !!modelData.todoId
+                            todoId: modelData.todoId || ""
+                        }
                     }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        enabled: !modelData.todoId
                         onClicked: page.openDetail()
                     }
                     // 右键单卡菜单（自绘：Controls 弹窗在无边框 Tool 窗上有幽灵半开前科）
@@ -151,6 +158,7 @@ Item {
 
             // 已忽略条目的恢复入口（不忽略就别占地方；轨色信息条）
             Rectangle {
+                objectName: "todo-restore"
                 visible: Bridge.ignoredHw > 0
                 width: parent.width; height: 34; radius: Ui.Theme.radiusSm
                 color: Ui.Theme.track

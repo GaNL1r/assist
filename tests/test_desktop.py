@@ -415,6 +415,65 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertTrue(self.item("mode-desktop", details).property("chosen"))
         self.assertEqual(load_settings()["display_mode"], "desktop")
 
+    def test_manual_todo_form_completion_and_bulk_restore(self):
+        from datetime import timedelta
+
+        from PySide6.QtCore import QMetaObject
+        from PySide6.QtTest import QTest
+
+        app = self.app
+        details = app.detail_win
+        was_visible = details.isVisible()
+
+        def press(name):
+            button = self.item(name, details)
+            self.assertTrue(button.isVisible())
+            self.assertTrue(QMetaObject.invokeMethod(button, "clicked"))
+            app.qapp.processEvents()
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(str(Path(directory) / "store.json"))
+            store.set_deadlines([{"course": "示例课", "title": "过期作业",
+                                  "deadline_dt": datetime.now() - timedelta(days=1)}])
+            with patch.object(app, "store", store), patch.object(app.detail_bridge, "_refresh_hw_cb"):
+                try:
+                    app.show_detail("待办")
+                    QTest.qWait(350)
+                    press("todo-new")
+                    title = self.item("todo-title", details)
+                    deadline = self.item("todo-deadline", details)
+                    press("todo-save")
+                    self.assertIn("标题必填", self.item("todo-form-hint", details).property("text"))
+                    title.setProperty("text", "<b>个人待办</b>")
+                    deadline.setProperty("text", "错误时间")
+                    press("todo-save")
+                    self.assertIn("YYYY-MM-DD", self.item("todo-form-hint", details).property("text"))
+                    deadline.setProperty("text", (datetime.now() + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M"))
+                    press("todo-save")
+                    self.assertFalse(self.item("todo-form", details).isVisible())
+                    todo_id = store.custom_todos()[0]["id"]
+                    self.assertEqual(app.bridge.ddlRows[0]["todoId"], todo_id)
+                    self.assertEqual(app._desktop_view(False)["items"][0]["todoId"], todo_id)
+                    press("todo-toggle-" + todo_id)
+                    self.assertTrue(store.custom_todos()[0]["done"])
+                    self.assertNotIn("todoId", app.bridge.ddlRows[0])
+                    press("todo-completed")
+                    press("todo-toggle-" + todo_id)
+                    self.assertFalse(store.custom_todos()[0]["done"])
+                    press("todo-delete-" + todo_id)
+                    self.assertFalse(store.custom_todos())
+                    press("hide-expired-homework")
+                    self.assertFalse(app.detail_bridge.board["items"])
+                    self.assertEqual(app.detail_bridge.hwIgnored, 1)
+                    self.assertTrue(self.item("todo-restore", details).isVisible())
+                    app.detail_bridge.unignoreAll()
+                    self.assertEqual(app.detail_bridge.board["expiredHomework"], 1)
+                finally:
+                    app.detail_bridge.set_refreshing(False)
+                    if not was_visible:
+                        details.hide()
+        app._refresh_ddl()
+
     def test_shu_settings_has_atrust_guide_and_offline_import(self):
         from PySide6.QtTest import QTest
 

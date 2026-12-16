@@ -266,7 +266,7 @@ class TaskTests(TemporaryHome):
             self.assertFalse(view["complete"])
             self.assertIn("班级 2", view["warning"])
             self.assertNotIn("do-not-include", str(view))
-            self.assertEqual(view["counts"], {"作业": 2, "考试": 1, "活动": 2, "任务点": 1})
+            self.assertEqual(view["counts"], {"作业": 2, "考试": 1, "活动": 2, "任务点": 1, "待办": 0})
             self.assertEqual(
                 sorted(r["title"] for r in view["items"] if r["stale"]),
                 sorted(["题一", "期末", "课堂讨论", "还剩 1 个任务点"]),

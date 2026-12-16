@@ -140,8 +140,12 @@ def task_view(store, now: datetime | None = None) -> dict:
     now = now or datetime.now()
     ignored = set(store.hw_ignores())
     hw = [r for r in store.get_deadlines() if not store.hw_is_ignored(r, ignored)]
+    todos = store.custom_todos()
     board = task_board(hw, store.get_display_exams(), store.get_progress(), store.task_issues(),
-                       now, links=True, activities=store.get_activities())
+                       now, links=True, activities=store.get_activities(), custom_todos=todos)
+    board["completedTodos"] = [{"id": row["id"], "title": row["title"]}
+                               for row in reversed(todos) if row["done"]]
+    board["expiredHomework"] = sum(row["expired"] and row["kind"] == "作业" for row in board["items"])
     for row in board["items"]:
         row["deadline_iso"] = row["time"]
     # 时间文字、课程颜色沿用原作业卡片，顺序以待办汇总为准。
@@ -520,8 +524,10 @@ def ddl_view(items: list[dict], now: datetime | None = None,
                "status": r.get("status", ""), "cbg": cbg, "cfg": cfg,
                "url": r.get("url", "") or "",
                "courseUrl": r.get("courseUrl", "") or ""}
+        if r.get("todoId"):
+            row["todoId"] = r["todoId"]
         if dt_ is None:
-            row.update({"deadlineLabel": "截止未知", "remainText": "—",
+            row.update({"deadlineLabel": "无截止时间" if row["kind"] == "待办" else "截止未知", "remainText": "—",
                         "urgency": "unknown"})
         else:
             delta = dt_ - now

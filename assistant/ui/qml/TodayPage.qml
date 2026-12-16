@@ -353,12 +353,15 @@ Item {
                 Column {
                     x: 16; anchors.verticalCenter: parent.verticalCenter; spacing: 2
                     Text {
-                        text: parent.parent.first ? parent.parent.first.course : ""
+                        width: 200; elide: Text.ElideRight; textFormat: Text.PlainText
+                        text: parent.parent.first ? (parent.parent.first.todoId ? "手动 · " : "")
+                                                   + parent.parent.first.course : ""
                         color: Ui.Theme.fg3; font.pixelSize: Ui.Theme.fsCap
                         font.family: Ui.Theme.fontFamily
                     }
                     Text {
                         width: 200
+                        textFormat: Text.PlainText
                         text: parent.parent.first ? parent.parent.first.title : ""
                         color: Ui.Theme.fg; font.pixelSize: Ui.Theme.fsSub; font.weight: Font.Medium
                         font.family: Ui.Theme.fontFamily
