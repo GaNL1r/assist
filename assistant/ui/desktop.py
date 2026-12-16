@@ -7,7 +7,9 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 
+from assistant.ui.shell_window import ShellWindow
 from assistant.ui.wallpaper import wallpaper_shade
+from assistant.ui.window_motion import WindowMotion
 
 
 def refresh_shade(window: QQuickWindow) -> None:
@@ -68,5 +70,13 @@ def create_desktop(engine: QQmlApplicationEngine, layout: dict, view: dict) -> Q
     if saved:
         window.setPosition(QPoint(x, y))
     fit_desktop(window, default_position=not saved)
-    window.refitRequested.connect(partial(fit_desktop, window))
+    motion = WindowMotion(window)
+    window.setProperty("motion", motion)
+    window.shell = ShellWindow(window, desktop=True)
+    window.refitRequested.connect(partial(_refit_after_content_change, window, motion))
     return window
+
+
+def _refit_after_content_change(window, motion) -> None:
+    if not motion.active:
+        fit_desktop(window)

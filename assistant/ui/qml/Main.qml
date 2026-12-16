@@ -12,6 +12,7 @@ Window {
     height: card.expanded ? 540 : 64
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.NoDropShadowWindowHint
     color: "transparent"
+    property var motion
 
     // 截图/调试模式入口（app 侧 QMetaObject 调用）
     function toggleMode() { card.expanded = !card.expanded }
@@ -35,6 +36,7 @@ Window {
     Rectangle {
         id: card
         property bool expanded: false
+        onExpandedChanged: if (expanded && root.motion) root.motion.fit_height(540)
         property int tab: 0          // 0今天 1课表 2作业 3动态
         anchors.fill: parent
         radius: Ui.Theme.radiusLg
@@ -50,61 +52,15 @@ Window {
             width: parent.width; height: 64
 
             MouseArea {
-                id: dragArea
+                objectName: "floating-drag"
                 anchors.fill: parent
-                property point pressGlobal
-                property point pressWindow
-                property bool moved
-                onPressed: mouse => {
-                    snapAnim.stop()   // 磁吸滑行中再抓 = 立即接管
-                    pressGlobal = mapToGlobal(mouse.x, mouse.y)
-                    pressWindow = Qt.point(root.x, root.y)
-                    moved = false
-                }
-                onPositionChanged: mouse => {
-                    const g = mapToGlobal(mouse.x, mouse.y)
-                    const dx = g.x - pressGlobal.x, dy = g.y - pressGlobal.y
-                    if (Math.abs(dx) + Math.abs(dy) > 5) moved = true
-                    if (moved) { root.x = pressWindow.x + dx; root.y = pressWindow.y + dy }
-                }
+                onPressed: root.motion.begin()
+                onPositionChanged: if (pressed) root.motion.update()
                 onReleased: {
-                    if (!moved) card.expanded = !card.expanded
-                    else topbar._snapToEdges()   // 嵌套对象里只认组件根，函数要 id 限定
+                    if (root.motion.finish()) Bridge.save_position(root.x, root.y)
+                    else card.expanded = !card.expanded
                 }
-            }
-
-            function _snapToEdges() {
-                // 贴边磁吸：24px 内吸附最近屏幕边（Class Widgets 手感的简化版）
-                const m = 24
-                let tx = root.x, ty = root.y
-                if (root.x < m) tx = 0
-                else if (root.x + root.width > Screen.width - m)
-                    tx = Screen.width - root.width
-                if (root.y < m) ty = 0
-                if (tx === root.x && ty === root.y) {
-                    Bridge.save_position(root.x, root.y)
-                    return
-                }
-                snapAnim.stop()
-                snapAnim.tx = tx; snapAnim.ty = ty
-                snapAnim.start()
-            }
-
-            ParallelAnimation {
-                id: snapAnim
-                property real tx: 0
-                property real ty: 0
-                NumberAnimation {
-                    target: root; property: "x"; to: snapAnim.tx
-                    duration: 200; easing.type: Easing.Bezier
-                    easing.bezierCurve: Ui.Theme.ccEnter
-                }
-                NumberAnimation {
-                    target: root; property: "y"; to: snapAnim.ty
-                    duration: 200; easing.type: Easing.Bezier
-                    easing.bezierCurve: Ui.Theme.ccEnter
-                }
-                onStopped: Bridge.save_position(root.x, root.y)
+                onCanceled: if (root.motion.finish()) Bridge.save_position(root.x, root.y)
             }
 
             Row {
@@ -444,18 +400,7 @@ component CtxItem: Rectangle {
     }
 }
 
-    Component.onCompleted: {
-        const p = Bridge.initial_position()
-        // 存档有效（在屏幕内）才用；否则默认主屏右上角
-        if (p[0] >= 0 && p[0] < Screen.width - 100 && p[1] >= 0
-                && p[1] < Screen.height - 80) {
-            root.x = p[0]; root.y = p[1]
-        } else {
-            root.x = Screen.width - root.width - 40
-            root.y = 80
-        }
-        enterAnim.start()
-    }
+    Component.onCompleted: enterAnim.start()
     ParallelAnimation {
         id: enterAnim
         NumberAnimation { target: card; property: "opacity"; from: 0; to: 1; duration: 150 }

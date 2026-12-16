@@ -50,6 +50,8 @@ from assistant.ui.desktop import create_desktop, fit_desktop, refresh_shade  # n
 from assistant.ui.detail import load_settings, save_settings  # noqa: E402
 from assistant.ui.detail_bridge import DetailBridge  # noqa: E402
 from assistant.ui.shu import ShuBridge  # noqa: E402
+from assistant.ui.shell_window import ShellWindow  # noqa: E402
+from assistant.ui.window_motion import WindowMotion, place_floating  # noqa: E402
 from assistant.learning_account import LearningAccount, LOGIN_GUIDE  # noqa: E402
 from assistant.ui.learning_account import LearningAccountBridge  # noqa: E402
 
@@ -399,6 +401,10 @@ class App(QObject):
         if len(self.engine.rootObjects()) < 2:
             raise RuntimeError("QML 加载失败（看上方 stderr 的 qml 警告）")
         self.floating_win = self.engine.rootObjects()[0]
+        self.floating_motion = WindowMotion(self.floating_win, snap=24)
+        self.floating_win.setProperty("motion", self.floating_motion)
+        self.floating_shell = ShellWindow(self.floating_win)
+        place_floating(self.floating_win, self._load_pos())
         self.widget = self.floating_win
         self.desktop_win = None
         self._latest_snapshot = {}
@@ -580,6 +586,7 @@ class App(QObject):
             self.desktop_win = create_desktop(self.engine, layout, view)
             self._desktop_data = view
             self.desktop_win.layoutEdited.connect(self._save_desktop_layout)
+            self.desktop_win.positionEdited.connect(self._save_desktop_position)
         return self.desktop_win
 
     def _refresh_desktop(self) -> None:
@@ -602,8 +609,12 @@ class App(QObject):
         return True
 
     def _save_desktop_layout(self) -> None:
+        fit_desktop(self.desktop_win)
+        self._save_desktop_position()
+
+    def _save_desktop_position(self) -> None:
         w = self.desktop_win
-        fit_desktop(w)
+        refresh_shade(w)
         layout = {"x": w.x(), "y": w.y(), "zoom": w.property("zoom"),
                   "auto_place": w.property("autoPlace"), "shade": w.property("shade"),
                   "folded": w.property("folded"), "private": w.property("privateMode")}
@@ -639,6 +650,8 @@ class App(QObject):
             fit_desktop(self.widget)
             self.widget.showNormal()
             self.widget.lower()
+            # Qt 在显示 Tool 窗时会重设 Owner。置底完成后再绑定 Explorer。
+            self.widget.shell.ensure()
         else:
             self.widget.show()
 

@@ -11,6 +11,7 @@ Window {
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint
            | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint
     color: "transparent"
+    property var motion
     required property var view
     required property var widgetBridge
     required property var detailBridge
@@ -36,6 +37,7 @@ Window {
     readonly property color ink: "#FFFAF6"
     readonly property color line: "#34FFF4ED"
     signal layoutEdited()
+    signal positionEdited()
     signal refitRequested()
 
     width: Math.round(panelWidth * zoom / 100)
@@ -109,21 +111,15 @@ Window {
             objectName: "desktop-drag"
             width: 230; height: root.folded ? 68 : 100
             cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
-            property point anchor
-            property point origin
-            onPressed: mouse => {
-                anchor = mapToGlobal(mouse.x, mouse.y)
-                origin = Qt.point(root.x, root.y)
-            }
-            onPositionChanged: mouse => {
-                if (!pressed) return
-                const point = mapToGlobal(mouse.x, mouse.y)
-                root.x = origin.x + point.x - anchor.x
-                root.y = origin.y + point.y - anchor.y
-            }
-            onReleased: if (origin.x !== root.x || origin.y !== root.y) {
-                root.autoPlace = false
-                root.layoutEdited()
+            onPressed: root.motion.begin()
+            onPositionChanged: if (pressed) root.motion.update()
+            onReleased: commitPosition()
+            onCanceled: commitPosition()
+            function commitPosition() {
+                if (root.motion.finish()) {
+                    root.autoPlace = false
+                    root.positionEdited()
+                }
             }
         }
         Copy {
@@ -438,25 +434,20 @@ Window {
             anchors.right: parent.right; anchors.bottom: parent.bottom
             width: 32; height: 32; visible: !root.folded
             cursorShape: Qt.SizeFDiagCursor
-            property real startX
-            property int startZoom
             LineIcon {
                 x: 0; y: 0; visible: root.controls
                 tint: grip.pressed ? root.peach : root.muted
                 path: "M8 20 L20 8 M15 20 L20 15"
             }
-            onPressed: mouse => {
-                startX = mapToGlobal(mouse.x, mouse.y).x
-                startZoom = root.zoom
-            }
-            onPositionChanged: mouse => {
-                if (!pressed) return
-                const dx = mapToGlobal(mouse.x, mouse.y).x - startX
-                root.zoom = Math.min(140, Math.max(80, Math.round(startZoom + dx * 100 / root.panelWidth)))
-            }
-            onReleased: {
-                if (startZoom !== root.zoom) root.autoPlace = false
-                root.layoutEdited()
+            onPressed: root.motion.begin_resize()
+            onPositionChanged: if (pressed) root.motion.update()
+            onReleased: commitZoom()
+            onCanceled: commitZoom()
+            function commitZoom() {
+                if (root.motion.finish()) {
+                    root.autoPlace = false
+                    root.layoutEdited()
+                }
             }
         }
     }
