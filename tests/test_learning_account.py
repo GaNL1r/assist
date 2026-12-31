@@ -39,7 +39,7 @@ class LearningAccountTests(unittest.TestCase):
             self.assertEqual(aes_decrypt(kwargs["data"]["uname"]), PHONE)
             self.assertEqual(aes_decrypt(kwargs["data"]["password"]), PASSWORD)
             session.cookies.set("_uid", COOKIE, domain=".chaoxing.com")
-            return Mock(json=lambda: {"status": success, "msg2": PHONE + PASSWORD + COOKIE})
+            return Mock(status_code=200, url=URL_LOGIN, headers={}, text="模拟登录响应", json=lambda: {"status": success, "msg2": PHONE + PASSWORD + COOKIE})
 
         def get(session, url, **kwargs):
             self.assertEqual(url, URL_BASE)
@@ -55,7 +55,7 @@ class LearningAccountTests(unittest.TestCase):
             self.assertEqual(url, URL_LOGIN)
             session.cookies.set("_uid", COOKIE, domain=".chaoxing.com")
             session.cookies.set("fid", "123", domain=".chaoxing.com")
-            return Mock(json=lambda: {"status": True})
+            return Mock(status_code=200, url=URL_LOGIN, headers={}, text="模拟登录响应", json=lambda: {"status": True})
 
         def get(session, url, *, allow_redirects, **kwargs):
             if url == URL_BASE:
@@ -201,6 +201,83 @@ class LearningAccountTests(unittest.TestCase):
         self.assertFalse(self.store.get_notices())
         self.assertEqual(self.store.custom_todos()[0]["title"], "虚构的个人待办")
         self.assertEqual(self.store.get_display_exams()[0]["name"], "虚构教务考试")
+
+    def test_9010_manual_image_and_verification_use_current_session(self):
+        from PySide6.QtCore import QUrl
+        from assistant.app import ScanWorker
+        from assistant.ui.learning_account import LearningAccountBridge
+
+        account = self.account
+        client = account.client
+        client.session.cookies.set("demo", COOKIE)
+        self.store.set_antispider_paused(True)
+        worker = ScanWorker(client, self.store, Mock(), {}, account=account)
+        bridge = LearningAccountBridge()
+        bridge.sync_state(account.state())
+        bridge.captcha_requested.connect(worker.fetch_captcha)
+        bridge.verify_requested.connect(worker.verify_captcha)
+        bridge.clear_requested.connect(worker.clear_captcha)
+        worker.captcha_ready.connect(bridge.show_captcha)
+        worker.captcha_done.connect(bridge.finish_captcha)
+        worker.account_state.connect(bridge.sync_state)
+        worker.watcher.refresh_tasks = Mock()
+        client.session.get = Mock(return_value=Mock(status_code=200, content=b"\x89PNG\r\n\x1a\nfictional"))
+        client.session.post = Mock()
+        for body in ("验证码错误", '{"success":false}', "操作异常", "", "<html>错误页</html>"):
+            client.session.post.return_value = Mock(status_code=200, text=body, url=URL_STUMIDDLE, headers={})
+            self.assertFalse(client.submit_antispider_captcha("1234"))
+        client.session.post.reset_mock()
+        client.session.post.return_value = Mock(status_code=202, text="【9010】", url=URL_STUMIDDLE, headers={})
+        client.session.get.return_value.content = b"<html>fictional error</html>"
+        bridge.get_captcha()
+        self.assertFalse(bridge.state["captcha"])
+        self.assertIsNone(account._captcha_dir)
+        client.session.get.return_value.content = b"\x89PNG\r\n\x1a\nfictional"
+        client.session.get.reset_mock()
+        bridge.get_captcha()
+        first = Path(QUrl(bridge.state["captcha"]).toLocalFile())
+        self.assertTrue(first.is_file())
+        bridge.verify("123")
+        client.session.post.assert_not_called()
+        bridge.verify("1234")
+        self.assertFalse(first.exists())
+        self.assertTrue(self.store.antispider_paused)
+        worker.watcher.refresh_tasks.assert_not_called()
+        client.session.get.assert_called_once()
+        bridge.get_captcha()
+        second = Path(QUrl(bridge.state["captcha"]).toLocalFile())
+        self.assertNotEqual(first, second)
+        bridge.close_captcha()
+        self.assertFalse(second.exists())
+        bridge.get_captcha()
+        third = Path(QUrl(bridge.state["captcha"]).toLocalFile())
+        client.session.post.return_value = Mock(status_code=200, text="验证通过", url=URL_STUMIDDLE, headers={})
+        bridge.verify("5678")
+        self.assertEqual(client.session.post.call_args.kwargs["data"]["ucode"], "5678")
+        self.assertFalse(third.exists())
+        self.assertFalse(bridge.state["paused"])
+        self.assertFalse(self.store.antispider_paused)
+        worker.watcher.refresh_tasks.assert_called_once()
+        self.assertIs(account.client, client)
+
+    def test_captcha_closed_during_fetch_discards_late_result(self):
+        from assistant.ui.learning_account import LearningAccountBridge
+        bridge = LearningAccountBridge()
+        bridge.sync_state({"paused": True})
+        clear = Mock()
+        bridge.clear_requested.connect(clear)
+        bridge.get_captcha()
+        bridge.close_captcha()
+        bridge.get_captcha()
+        bridge.show_captcha("file:///fictional.png")
+        self.assertTrue(bridge.state["busy"])
+        self.assertFalse(bridge.state["captcha"])
+        bridge.show_captcha("file:///new.png")
+        self.assertEqual(bridge.state["captcha"], "file:///new.png")
+        bridge.close_captcha()
+        self.assertEqual(clear.call_count, 2)
+        self.assertFalse(bridge.state["captcha"])
+        self.assertFalse(bridge.state["busy"])
 
     def test_domain_relogin_updates_desktop_state(self):
         client = DesktopClient(self.root, credentials=(PHONE, PASSWORD))

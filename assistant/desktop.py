@@ -43,6 +43,8 @@ def desktop_view(snap: dict, board: dict, schedule: dict, *, private: bool = Fal
         "warning": "" if board["complete"] else ("待办尚未同步" if pending else "读取不完整，可能有遗漏"),
         "lesson": {}, "items": [],
     }
+    if any(problem.get("source") == "9010" for problem in issues):
+        result["warning"] = "9010 · 请到设置验证"
     if not private:
         result["lesson"] = _course(snap, schedule, now)
         fields = ("title", "course", "kind", "source", "status", "deadlineLabel", "remainText",

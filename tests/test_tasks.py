@@ -18,7 +18,8 @@ from assistant.watcher import Watcher
 from xuexitong_mcp import cli, storage
 from xuexitong_mcp.activities import read_activities
 from xuexitong_mcp.client import (
-    URL_BASE, URL_COURSELIST, URL_STUMIDDLE, AuthResult, ChaoxingClient, HomeworkUnavailable, parse_school_fid,
+    URL_ANTISPIDER, URL_BASE, URL_COURSELIST, URL_STUMIDDLE, AntispiderError,
+    AuthResult, ChaoxingClient, HomeworkUnavailable, parse_school_fid,
 )
 from xuexitong_mcp.tasks import (
     fetch_board,
@@ -405,6 +406,115 @@ class TaskTests(TemporaryHome):
                                                      headers={}, text="暂无课程"))
         self.assertTrue(client.probe_session())
 
+    def test_9010_precedes_login_and_query_parsing(self):
+        client = ChaoxingClient()
+        client.login = Mock()
+        for method in ("get", "post"):
+            for status, url, location, body in (
+                (302, URL_STUMIDDLE, "/antispiderShowVerify.ac", ""),
+                (200, URL_ANTISPIDER, "", ""),
+                (202, URL_STUMIDDLE, "", "【9010】操作异常"),
+                (200, URL_STUMIDDLE, "", "用户登录 9010 请输入验证码"),
+            ):
+                with self.subTest(method=method, status=status):
+                    response = Mock(status_code=status, url=url, headers={"Location": location}, text=body)
+                    transport = Mock(return_value=response)
+                    setattr(client.session, method, transport)
+                    with self.assertRaisesRegex(AntispiderError, "9010"):
+                        getattr(client, method)(URL_STUMIDDLE)
+                    transport.assert_called_once()
+        client.login.assert_not_called()
+        response = Mock(status_code=202, url=URL_STUMIDDLE, headers={}, text="稍后再试")
+        client.session.get = Mock(return_value=response)
+        self.assertIs(client.get(URL_STUMIDDLE), response)
+        response.status_code = 200
+        response.text = "第 9010 题：验证码的用途"
+        self.assertIs(client.get(URL_STUMIDDLE), response)
+
+    def test_9010_stops_redirect_before_follow_and_preserves_cli_exit_code(self):
+        client = ChaoxingClient()
+        response = Mock(url=URL_STUMIDDLE, headers={"Location": URL_ANTISPIDER})
+        with self.assertRaises(AntispiderError):
+            client.session.hooks["response"][0](response)
+        response.close.assert_called_once()
+        client.session.get = Mock(return_value=Mock(status_code=302, url=URL_STUMIDDLE,
+                                                    headers={"Location": URL_ANTISPIDER}, text=""))
+        with self.assertRaises(AntispiderError):
+            client.download_material(A, 1, str(self.home))
+        with patch.object(cli, "_client", return_value=client), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["tasks", "--all-courses"]), 3)
+
+    def test_9010_first_course_stops_scan_refresh_and_deadlines(self):
+        for mode in ("scan", "refresh", "deadlines"):
+            with self.subTest(mode=mode):
+                store = Store(self.home / (mode + ".json"))
+                client = FakeClient()
+                watcher = Watcher(client, store)
+                watcher.refresh_tasks()
+                old = store.get_deadlines()
+                client.fetch_homework = Mock(side_effect=AntispiderError())
+                for name in ("fetch_materials_recursive", "fetch_chapters", "fetch_exams",
+                             "fetch_notices", "fetch_activity_list"):
+                    setattr(client, name, Mock())
+                if mode == "deadlines":
+                    with self.assertRaises(AntispiderError):
+                        client.fetch_deadline_overview(courses=[A, B], issues=[])
+                else:
+                    if mode == "scan":
+                        self.assertEqual(watcher.scan_once(full=True), [])
+                    else:
+                        watcher.refresh_tasks()
+                    self.assertTrue(store.antispider_paused)
+                    self.assertEqual(store.get_deadlines(), old)
+                    self.assertTrue(store.course_state(watcher._cid(A))["homework_open"])
+                    self.assertEqual(len(store.task_issues()), 1)
+                    self.assertIn("设置 → 学习通账号", task_view(store, NOW)["warning"])
+                    store.save()
+                    restarted = Watcher(client, Store(store.path))
+                    restarted.scan_once(full=True)
+                    self.assertTrue(restarted.store.antispider_paused)
+                client.fetch_homework.assert_called_once()
+                self.assertEqual(client.fetch_homework.call_args.args[0], A)
+                for name in ("fetch_materials_recursive", "fetch_chapters", "fetch_exams",
+                             "fetch_notices", "fetch_activity_list"):
+                    getattr(client, name).assert_not_called()
+
+    def test_9010_late_failure_rolls_back_cache_and_manual_retry_recovers(self):
+        store = Store(self.path)
+        client = FakeClient()
+        watcher = Watcher(client, store)
+        watcher.refresh_tasks()
+        old = store.get_deadlines()
+        client.fetch_homework = Mock(return_value={"items": []})
+        client.fetch_chapters = Mock(side_effect=AntispiderError())
+        with patch("assistant.watcher.time.sleep"):
+            watcher.refresh_tasks()
+            client.fetch_chapters.assert_called_once()
+            self.assertTrue(store.antispider_paused)
+            self.assertEqual(store.get_deadlines(), old)
+            self.assertEqual(watcher.fresh_deadlines, [])
+            self.assertFalse(store.last_scan)
+            client.fetch_chapters = Mock(return_value={"progress": (1, 2)})
+            watcher.refresh_tasks()
+            self.assertFalse(store.antispider_paused)
+            self.assertEqual(store.get_deadlines(), [])
+
+    def test_9010_in_details_materials_and_activities_propagates(self):
+        client = FakeClient()
+        client.fetch_homework = Mock(return_value={"items": [{"title": "示例", "status": "未交",
+                                                               "url": "https://example.invalid"}]})
+        client.get = Mock(side_effect=AntispiderError())
+        with self.assertRaises(AntispiderError):
+            client.fetch_deadline_overview(courses=[A, B])
+        client.fetch_homework.assert_called_once()
+        client.fetch_materials = Mock(side_effect=AntispiderError())
+        with self.assertRaises(AntispiderError):
+            ChaoxingClient.fetch_materials_recursive(client, A, "")
+        client.fetch_activity_list = Mock(side_effect=AntispiderError())
+        with self.assertRaises(AntispiderError):
+            read_activities(client, [A, B])
+        client.fetch_activity_list.assert_called_once()
+
     def test_domain_login_redirect_forces_login_even_if_other_domain_is_valid(self):
         for method in ("get", "post"):
             with self.subTest(method=method):
@@ -614,6 +724,22 @@ class TaskTests(TemporaryHome):
             client.fail = False
             watcher.refresh_tasks()
             self.assertTrue(task_view(store, NOW)["complete"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 桌面")
+    def test_worker_pauses_queued_scans_and_extras(self):
+        from assistant.app import ScanWorker
+        store = Store(self.path)
+        client = FakeClient()
+        worker = ScanWorker(client, store, Mock(), {})
+        client.fetch_homework = Mock(side_effect=AntispiderError())
+        client.fetch_exams = Mock()
+        worker.do_scan()
+        worker.trigger.emit(False)
+        worker.startup_trigger.emit(True)
+        worker.extras_request.emit("exams")
+        client.fetch_homework.assert_called_once()
+        client.fetch_exams.assert_not_called()
+        self.assertTrue(Store(self.path).antispider_paused)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows 桌面")
     def test_scan_worker_refresh_signals_without_network(self):

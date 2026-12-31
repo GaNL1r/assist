@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from .tasks import READ_ERRORS, course_key, issue
+from .tasks import AntispiderError, READ_ERRORS, course_key, issue
 
 SOURCES = ("课堂活动", "任务包")
 _CN = timezone(timedelta(hours=8))
@@ -78,6 +78,8 @@ def read_activities(client, courses, stop_check=None) -> tuple[list[dict], list[
                 raise InterruptedError
             try:
                 entries = _entries(client.fetch_activity_list(course, source))
+            except AntispiderError:
+                raise
             except READ_ERRORS:
                 problems.append(issue(source, course))
                 continue

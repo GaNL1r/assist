@@ -474,6 +474,61 @@ class DesktopWindowTests(unittest.TestCase):
                         details.hide()
         app._refresh_ddl()
 
+    def test_9010_settings_form_and_timer(self):
+        from PySide6.QtGui import QImage
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import QUrl
+        import time
+        app = self.app
+        bridge = app.learning_account
+
+        def wait_worker():
+            for _ in range(100):
+                time.sleep(0.01)
+                app.qapp.processEvents()
+                if not bridge.state["busy"]:
+                    return
+            self.fail("后台验证超时")
+
+        original = app.worker.account.state()
+        window = app.detail_win
+        app.timer.start()
+        app.store.set_antispider_paused(True)
+        app.worker.account_state.emit(dict(original, paused=True))
+        QTest.qWait(30)
+        self.assertFalse(app.timer.isActive())
+        app.show_detail("设置")
+        QTest.qWait(250)
+        scroll = self.item("settings-scroll", window)
+        try:
+            self.assertAlmostEqual(scroll.property("contentY"), self.item("learning-account-card", window).y() - 8, delta=1)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "sample.png"
+                image = QImage(100, 32, QImage.Format_RGB32)
+                image.fill(0xFFFFFF)
+                self.assertTrue(image.save(str(path)))
+                with patch.object(app.worker.account, "fetch_captcha", return_value=QUrl.fromLocalFile(str(path)).toString()), \
+                        patch.object(app.worker.account, "verify_captcha", return_value=False) as verify:
+                    self.click("learning-captcha-fetch", window)
+                    wait_worker()
+                    self.assertTrue(self.item("learning-captcha-image", window).isVisible())
+                    code = self.item("learning-captcha-code", window)
+                    code.setProperty("text", "1234")
+                    self.click("learning-captcha-submit", window)
+                    wait_worker()
+                    verify.assert_called_once_with("1234")
+                    self.assertFalse(code.property("text"))
+                    self.assertFalse(bridge.state["captcha"])
+                    self.assertTrue(bridge.state["paused"])
+        finally:
+            app.store.set_antispider_paused(False)
+            app.worker.account_state.emit(original)
+            QTest.qWait(30)
+            self.assertTrue(app.timer.isActive())
+            app.timer.stop()
+            window.requestClose()
+            QTest.qWait(220)
+
     def test_learning_account_form_clears_password_and_confirms_logout(self):
         from PySide6.QtTest import QTest
 
@@ -570,7 +625,8 @@ class DesktopWindowTests(unittest.TestCase):
             def post(session, *_args, **_kwargs):
                 events.append(("login", session.cookies.get("_uid"), threading.get_ident()))
                 session.cookies.set("_uid", "new-test-cookie", domain=".chaoxing.com")
-                return Mock(json=lambda: {"status": True})
+                return Mock(json=lambda: {"status": True}, status_code=200, text='{"status":true}',
+                            url="https://passport2.chaoxing.com/fanyalogin", headers={})
 
             with patch.object(Watcher, "scan_once", autospec=True, side_effect=scan), \
                     patch.object(requests.Session, "post", autospec=True, side_effect=post), \

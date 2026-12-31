@@ -23,6 +23,8 @@
   ]
 }
 """
+from contextlib import contextmanager
+from copy import deepcopy
 import re
 import threading
 from uuid import uuid4
@@ -83,7 +85,8 @@ class Store:
             if reset:
                 for key in ("last_scan", "last_full_scan", "seen_exams", "last_read",
                             "schedule_cache", "exams_cache", "progress_cache", "notices_cache",
-                            "notice_reads", "deadlines_cache", "activities_cache", "hw_ignores"):
+                            "notice_reads", "deadlines_cache", "activities_cache", "hw_ignores",
+                            "antispider_paused"):
                     data.pop(key, None)
                 data.update(courses={}, seen_notices=[])
                 for key in ("timeline", "pending_silent"):
@@ -93,6 +96,39 @@ class Store:
                                           if key.startswith("todo:")}
             write_private(self.path, data)
             self._data = data
+
+    @property
+    def antispider_paused(self) -> bool:
+        with self._lock:
+            return bool(self._data.get("antispider_paused"))
+
+    def set_antispider_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._data["antispider_paused"] = paused
+
+    @contextmanager
+    def protect_scan(self):
+        """遇到 9010 时撤回半轮缓存和基线，不回滚并发的个人待办或教务修改。"""
+        from xuexitong_mcp.tasks import AntispiderError
+        keys = ("courses", "seen_exams", "seen_notices", "schedule_cache", "deadlines_cache",
+                "activities_cache", "exams_cache", "notices_cache", "progress_cache")
+        with self._lock:
+            previous = {k: self._data[k] for k in keys if k in self._data}
+            # 缓存按整体替换；只有课程基线会原地修改。
+            previous["courses"] = deepcopy(previous["courses"])
+            timeline = list(self._data["timeline"])
+        try:
+            yield
+        except AntispiderError:
+            with self._lock:
+                for key in keys:
+                    if key not in previous:
+                        self._data.pop(key, None)
+                self._data.update(previous, antispider_paused=True)
+                # 保留扫描过程中新增的本地提醒。
+                local = [row for row in self._data["timeline"] if row.get("todoId") and row not in timeline]
+                self._data["timeline"] = (local + timeline)[:TIMELINE_CAP]
+            raise
 
     # ---------- 巡检基线 ----------
 
@@ -498,10 +534,12 @@ class Store:
         with self._lock:
             return list(self._data.get("activities_cache", {}).get("rows", []))
 
-    def task_issues(self) -> list[dict]:
+    def task_issues(self, *, include_pause=True) -> list[dict]:
         """各类数据独立记录读取结果，首次同步前不能显示全部完成。"""
-        from xuexitong_mcp.tasks import issue
+        from xuexitong_mcp.tasks import ANTISPIDER_HINT, issue
         with self._lock:
+            if include_pause and self._data.get("antispider_paused"):
+                return [issue("9010", reason=ANTISPIDER_HINT)]
             issues = []
             for name, label in (("deadlines", "作业"), ("exams", "考试"),
                                 ("progress", "任务点"), ("activities", "课程活动")):

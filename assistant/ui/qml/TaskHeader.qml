@@ -12,6 +12,7 @@ Column {
     property bool showSearch: false
     property string inputError: ""
     readonly property var board: DBridge.board
+    readonly property bool needsVerify: board.issues.some(problem => problem.source === "9010")
     readonly property var labels: ["全部", "作业", "考试", "任务点", "活动", "手动", "24h"]
     readonly property var counts: [board.total, board.counts["作业"], board.counts["考试"],
                                    board.counts["任务点"], board.counts["活动"], board.counts["待办"] || 0, board.urgent]
@@ -141,7 +142,7 @@ Column {
             anchors.right: retry.left; anchors.rightMargin: 8
             anchors.verticalCenter: parent.verticalCenter
             wrapMode: Text.WrapAnywhere; textFormat: Text.PlainText
-            maximumLineCount: note.expanded ? 999 : 3; elide: Text.ElideRight
+            maximumLineCount: note.expanded || panel.needsVerify ? 999 : 3; elide: Text.ElideRight
             text: panel.board.warning
             color: Ui.Theme.warn; font.pixelSize: Ui.Theme.fsSub; font.family: Ui.Theme.fontFamily
             MouseArea {
@@ -154,14 +155,17 @@ Column {
             anchors.right: parent.right; anchors.rightMargin: 8
             anchors.verticalCenter: parent.verticalCenter
             width: 62; height: 28; enabled: !DBridge.refreshing && !Bridge.scanning
-            text: enabled ? "刷新重试" : "读取中…"
+            text: !enabled ? "读取中…" : panel.needsVerify ? "去验证" : "刷新重试"
             background: Rectangle { radius: 8; color: Ui.Theme.card }
             contentItem: Text {
                 text: retry.text; color: Ui.Theme.primaryDeep
                 horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                 font.family: Ui.Theme.fontFamily; font.pixelSize: Ui.Theme.fsSub
             }
-            onClicked: DBridge.refreshHw()
+            onClicked: {
+                if (panel.needsVerify) Bridge.action("open_settings")
+                else DBridge.refreshHw()
+            }
         }
     }
     Row {

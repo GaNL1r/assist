@@ -20,7 +20,16 @@ Window {
 
     property bool pinned: false
 
-    function setTab(i) { bar.currentIndex = i }
+    function setTab(i) {
+        bar.currentIndex = i
+        if (i === 4 && LearningAccount.state.paused) accountScroll.restart()
+    }
+    // 等设置页布局完成后再定位，避免 Flickable 初次布局重置滚动位置。
+    Timer { id: accountScroll; interval: 80; onTriggered: root.revealAccount() }
+    function revealAccount() {
+        if (bar.currentIndex === 4 && LearningAccount.state.paused)
+            setFlick.contentY = Math.max(0, learningCard.y - 8)
+    }
 
     // ===== 开关窗动效（值渐变；退场播完才真隐藏 → Python 恢复小窗）=====
     function requestOpen() {
@@ -117,9 +126,10 @@ Window {
                 WinBtn {
                     kind: "refresh"
                     busy: DBridge.refreshing || Bridge.scanning
-                    enabled: !busy
+                    enabled: !busy && !LearningAccount.state.busy
                     onClicked: {
-                        if (bar.currentIndex === 0) Bridge.action("scan_now")
+                        if (LearningAccount.state.paused) Bridge.action("open_settings")
+                        else if (bar.currentIndex === 0) Bridge.action("scan_now")
                         else if (bar.currentIndex === 1) DBridge.refreshHw()
                         else if (bar.currentIndex === 2) DBridge.refreshExtra("exams_progress")
                         else if (bar.currentIndex === 3) DBridge.refreshExtra("notices")
@@ -616,6 +626,7 @@ Window {
                 Flickable {
                     id: setFlick
                     objectName: "settings-scroll"
+                    onVisibleChanged: if (visible) accountScroll.restart()
                     anchors.top: parent.top; anchors.bottom: saveBtn.top
                     anchors.bottomMargin: 16
                     anchors.left: parent.left; anchors.right: parent.right
@@ -844,7 +855,7 @@ Window {
                             }
                         }
 
-                        XuexitongAccount { width: parent.width }
+                        XuexitongAccount { id: learningCard; width: parent.width }
 
                         ShuSchedule { width: parent.width }
 

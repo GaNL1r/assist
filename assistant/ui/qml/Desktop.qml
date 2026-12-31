@@ -419,8 +419,12 @@ Window {
             }
             Action {
                 x: root.privateMode ? 270 : 210; y: 12; width: 54; enabled: !root.busy; objectName: "desktop-refresh"
-                text: root.view.complete ? "刷新" : "重试"; opacity: enabled ? 1 : 0.5
-                onClicked: root.detailBridge.refreshHw()
+                text: root.view.warning.includes("9010") ? "验证" : root.view.complete ? "刷新" : "重试"
+                opacity: enabled ? 1 : 0.5
+                onClicked: {
+                    if (root.view.warning.includes("9010")) root.widgetBridge.action("open_settings")
+                    else root.detailBridge.refreshHw()
+                }
             }
             Action {
                 x: 267; y: 12; width: 62; objectName: "desktop-board"

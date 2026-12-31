@@ -16,7 +16,7 @@ from .classify import (classify_exam, classify_homework, classify_hw_status,
                        classify_material, classify_notice,
                        material_is_homeworkish, probe_dir)
 from xuexitong_mcp.activities import read_activities
-from xuexitong_mcp.client import HomeworkUnavailable
+from xuexitong_mcp.client import AntispiderError, HomeworkUnavailable
 from xuexitong_mcp.tasks import (course_key, issue, read_courses, read_exams,
                                  read_progress, selected_courses)
 from .snapshot import active_course_names
@@ -86,12 +86,24 @@ class Watcher:
         stop_check() 返回 True 时尽快收尾退出（用户退出程序时用）。
         """
         self.fresh_deadlines = []
+        if self.store.antispider_paused:
+            return []
+        try:
+            with self.store.protect_scan():
+                return self._scan_once(full, stop_check)
+        except AntispiderError:
+            self.fresh_deadlines = []
+            return []
+
+    def _scan_once(self, full, stop_check):
         events: list[Event] = []
         try:
             lg = self.client.ensure_login()
             if not lg.ok:  # ensure_login 内部已兜异常，这里必须显式判结果
                 self._failed_login()
                 return events
+        except AntispiderError:
+            raise
         except Exception:
             self._failed_login()
             return events
@@ -116,6 +128,8 @@ class Watcher:
                 # 污染动态页和未读角标（"模拟电子技术基础"实锤）。
                 self._record_events = course_key(c) in active_keys
                 events += self._scan_course(c, scanned)
+            except AntispiderError:
+                raise
             except Exception:
                 log.warning("课程 %s 扫描失败，保留已读数据", c.get("name"))
             finally:
@@ -151,6 +165,8 @@ class Watcher:
             if sched.get("lessons"):
                 self.store.set_schedule(sched)
                 return []
+        except AntispiderError:
+            raise
         except Exception:
             pass
         reason = "不可用，已用上次课表" if active_course_names(self.store) else "不可用，已查询全部课程"
@@ -178,6 +194,8 @@ class Watcher:
                 stop_check=stop_check, scanned=scanned)
         except InterruptedError:
             return
+        except AntispiderError:
+            raise
         except Exception:
             issues.append(issue("同步"))
         # 作业列表成功（含明确空列表）即可自愈；详情失败不代表作业模块关闭。
@@ -197,8 +215,18 @@ class Watcher:
 
     def refresh_tasks(self, stop_check=None) -> None:
         """手动重试，只刷新待办相关来源，不重扫资料和通知。"""
+        self.fresh_deadlines = []
+        try:
+            with self.store.protect_scan():
+                self._refresh_tasks(stop_check)
+        except AntispiderError:
+            self.fresh_deadlines = []
+
+    def _refresh_tasks(self, stop_check):
         try:
             logged_in = self.client.ensure_login().ok
+        except AntispiderError:
+            raise
         except Exception:
             logged_in = False
         if not logged_in:
@@ -206,7 +234,7 @@ class Watcher:
             return
         scope_issues = []
         if not active_course_names(self.store) or any(
-                e["source"] == "课表" for e in self.store.task_issues()):
+                e["source"] == "课表" for e in self.store.task_issues(include_pause=False)):
             scope_issues = self._sync_schedule(refresh=True)
         courses, problems = read_courses(self.client, refresh=True)
         active = selected_courses(courses, lessons=self.store.get_schedule().get("lessons", []))
@@ -215,6 +243,8 @@ class Watcher:
         if not (stop_check and stop_check()):
             self._scan_exams(manual=True)
             self.refresh_progress(stop_check, courses, force=True, issues=problems)
+            if not self.store.task_issues(include_pause=False) and not (stop_check and stop_check()):
+                self.store.set_antispider_paused(False)
 
     # ---------- 单课扫描 ----------
 
@@ -259,6 +289,8 @@ class Watcher:
         mats_ok = True
         try:
             mats = self.client.fetch_materials_recursive(c, "", max_depth=2)
+        except AntispiderError:
+            raise
         except Exception as e:
             mats_ok = False
             log.warning("资料区读取失败 %s：%s", cname, e)
@@ -282,6 +314,8 @@ class Watcher:
         events: list[Event] = []
         try:
             items = self.client.fetch_notices(limit=30)
+        except AntispiderError:
+            raise
         except Exception as e:
             log.warning("通知拉取失败：%s", e)
             return events
@@ -397,6 +431,8 @@ class Watcher:
                         return f"得分 {d['score']}" + \
                             (f" / 满分 {full}" if full else "")
                     break
+        except AntispiderError:
+            raise
         except Exception as e:
             log.debug("出分详情拉取失败：%s", e)
         return ""
@@ -425,6 +461,8 @@ class Watcher:
             import os
             os.remove(res["path"])
             return bool(hit)
+        except AntispiderError:
+            raise
         except Exception as e:
             log.warning("资料预读失败 %s：%s", filename, e)
             return False

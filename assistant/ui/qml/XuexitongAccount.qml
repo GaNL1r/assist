@@ -24,12 +24,21 @@ Rectangle {
     Connections {
         target: LearningAccount
         function onSignedIn() { card.closeForm() }
+        function onChanged() { if (!card.info.captcha) code.clear() }
     }
     onVisibleChanged: {
         if (!visible) {
             closeForm()
+            code.clear()
+            LearningAccount.close_captcha()
             confirmExit.stop()
         }
+    }
+    function verifyCode() {
+        if (info.busy || !code.acceptableInput || code.text.length !== 4) return
+        const entered = code.text
+        code.clear()
+        LearningAccount.verify(entered)
     }
     height: content.implicitHeight + 28
     color: Ui.Theme.card
@@ -200,6 +209,71 @@ Rectangle {
                     text: "取消"
                     onClicked: card.closeForm()
                 }
+            }
+        }
+        Column {
+            visible: card.info.paused
+            width: parent.width; spacing: 8
+            Caption {
+                objectName: "learning-9010"
+                width: parent.width; wrapMode: Text.Wrap
+                text: "学习通需要 9010 验证，已暂停自动巡检。请看图输入 4 位验证码，或在网页验证后刷新待办。"
+                color: Ui.Theme.danger
+            }
+            Flow {
+                width: parent.width; spacing: 8
+                Action {
+                    objectName: "learning-captcha-fetch"
+                    text: "获取验证码图片"; primary: !card.info.captcha
+                    enabled: !card.info.busy && !DBridge.refreshing && !Bridge.scanning
+                    onClicked: {
+                        code.clear()
+                        LearningAccount.get_captcha()
+                    }
+                }
+                Action {
+                    text: "打开学习通网页"
+                    onClicked: Qt.openUrlExternally("https://i.chaoxing.com/")
+                }
+                Action {
+                    text: "网页已验证，刷新待办"
+                    enabled: !card.info.busy && !DBridge.refreshing && !Bridge.scanning
+                    onClicked: {
+                        LearningAccount.close_captcha()
+                        DBridge.refreshHw()
+                    }
+                }
+            }
+            Flow {
+                width: parent.width; spacing: 8
+                visible: !!card.info.captcha
+                Image {
+                    id: captcha
+                    objectName: "learning-captcha-image"
+                    width: 116; height: 36
+                    source: card.info.captcha || ""
+                    cache: false; fillMode: Image.PreserveAspectFit
+                    onStatusChanged: if (status === Image.Error) code.clear()
+                }
+                Field {
+                    id: code; objectName: "learning-captcha-code"
+                    width: 100; maximumLength: 4
+                    placeholderText: "4 位验证码"
+                    validator: RegularExpressionValidator { regularExpression: /[0-9]{4}/ }
+                    inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhNoPredictiveText
+                    onAccepted: card.verifyCode()
+                }
+                Action {
+                    objectName: "learning-captcha-submit"
+                    text: "提交验证"; primary: true
+                    enabled: !card.info.busy && captcha.status === Image.Ready && code.acceptableInput
+                    onClicked: card.verifyCode()
+                }
+            }
+            Caption {
+                width: parent.width; wrapMode: Text.Wrap
+                visible: captcha.status === Image.Error
+                text: "图片没能加载，请重新获取。"; color: Ui.Theme.danger
             }
         }
         Caption {

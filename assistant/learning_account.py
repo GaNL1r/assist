@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import requests
 
-from xuexitong_mcp.client import AuthResult, ChaoxingClient
+from xuexitong_mcp.client import AntispiderError, AuthResult, ChaoxingClient
 from xuexitong_mcp.storage import _atomic_write, read_private, write_private
 
 LOGIN_GUIDE = "请到「详情 → 设置 → 学习通账号」登录。"
@@ -38,6 +38,8 @@ class DesktopClient(ChaoxingClient):
     def login(self, phone=None, password=None):
         try:
             result = super().login(phone, password)
+        except AntispiderError:
+            raise
         except requests.RequestException:
             return AuthResult(False, "连不上学习通，请检查网络后再试。")
         except Exception:
@@ -80,6 +82,7 @@ class LearningAccount:
         self.message = ""
         self.has_local = False
         self.pending_check = False
+        self._captcha_dir = None
 
     @staticmethod
     def env_credentials():
@@ -87,6 +90,7 @@ class LearningAccount:
 
     def restore(self):
         """读取已有会话，等正常巡检确认登录状态。"""
+        self.clear_captcha()
         if self.client is not None:
             self.client.retire()
         self.uses_env = False
@@ -129,7 +133,7 @@ class LearningAccount:
     def state(self):
         """只将状态、固定文案和脱敏号码送到 UI。"""
         logged_in = bool(self.client and self.client.authenticated)
-        return {"loggedIn": logged_in, "checking": self.pending_check,
+        return {"paused": self.store.antispider_paused, "loggedIn": logged_in, "checking": self.pending_check,
                 "phone": self.masked if logged_in else "", "usesEnv": self.uses_env,
                 "envAvailable": all(self.env_credentials()), "hasLocal": self.has_local,
                 "message": self.message}
@@ -141,6 +145,7 @@ class LearningAccount:
 
     def sign_in(self, phone: str, password: str, remember: bool) -> tuple[bool, str]:
         """在独立会话里登录并探测主页，成功后才替换账号。"""
+        self.clear_captcha()
         phone = phone.strip()
         masked = mask_phone(phone)
         if not masked or not password:
@@ -167,12 +172,16 @@ class LearningAccount:
             candidate.authenticated = candidate.checked = True
             candidate.persist = True
             self.client.retire()
+            self.store.set_antispider_paused(False)
             self.client = candidate
             self.masked = masked
             self.has_local = True
             self.uses_env = self.pending_check = False
             self.message = "已登录，正在同步课表和待办。"
             return True, self.message
+        except AntispiderError:
+            self.store.set_antispider_paused(True)
+            return False, "学习通需要 9010 验证，请先看图验证。"
         except requests.RequestException:
             return False, "连不上学习通，请检查网络后再试。"
         except Exception:
@@ -187,12 +196,47 @@ class LearningAccount:
             self._persist(None, None, mode="off", masked="", reset=True)
         except Exception:
             return False, "没能清除登录状态，请检查数据目录权限后再试。"
+        self.clear_captcha()
+        self.store.set_antispider_paused(False)
         self.client.retire()
         self.masked = ""
         self.has_local = False
         self.uses_env = self.pending_check = False
         self.message = "已退出学习通。"
         return True, self.message
+
+    def clear_captcha(self):
+        """丢弃当前验证码，下一张图片使用新路径。"""
+        if self._captcha_dir:
+            self._captcha_dir.cleanup()
+            self._captcha_dir = None
+
+    def fetch_captcha(self) -> str:
+        """只在用户点击后，用当前会话取图。"""
+        self.clear_captcha()
+        if not self.store.antispider_paused or not self.can_sync():
+            return ""
+        try:
+            self._captcha_dir = TemporaryDirectory(prefix="assist-captcha-")
+            path = Path(self._captcha_dir.name) / "captcha.png"
+            if self.client.fetch_antispider_captcha(str(path)) and path.is_file():
+                return path.as_uri()
+        except Exception:
+            pass
+        self.clear_captcha()
+        return ""
+
+    def verify_captcha(self, code: str) -> bool:
+        """只提交用户输入的四位验证码，成功或失败都清除旧图。"""
+        if not self._captcha_dir or not self.store.antispider_paused or not re.fullmatch(r"[0-9]{4}", code):
+            return False
+        try:
+            if self.client.submit_antispider_captcha(code):
+                self.store.set_antispider_paused(False)
+                return True
+            return False
+        finally:
+            self.clear_captcha()
 
     def _persist(self, config, cookies, *, mode, masked, reset):
         """先准备 DPAPI 密文，再替换文件。中途失败时恢复原文件。"""

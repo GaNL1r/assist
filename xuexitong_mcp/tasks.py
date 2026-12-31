@@ -16,6 +16,16 @@ READ_ERRORS = (
 )
 
 
+class AntispiderError(RuntimeError):
+    """学习通要求本人看图验证，不能当作单个来源失败继续请求。"""
+
+    def __init__(self):
+        super().__init__("学习通触发 9010 验证，请完成人工验证后再试。")
+
+
+ANTISPIDER_HINT = "学习通触发 9010 验证，已暂停自动巡检。请到「设置 → 学习通账号」看图验证后再刷新。"
+
+
 def course_key(course: dict) -> str:
     """课程和班级共同标识一次选课。"""
     return f"{course['courseid']}|{course['clazzid']}"
@@ -34,6 +44,8 @@ def warning(issues: list[dict]) -> str:
     """合并同一班级同一来源的问题，避免相同错误刷屏。"""
     if not issues:
         return ""
+    if any(item["source"] == "9010" for item in issues):
+        return ANTISPIDER_HINT
     labels = []
     for item in issues:
         label = item["course"]
@@ -56,6 +68,8 @@ def read_courses(client, *, refresh=False) -> tuple[list[dict], list[dict]]:
             and isinstance(c.get("name"), str)
             and c["name"].strip()
         ]
+    except AntispiderError:
+        raise
     except READ_ERRORS:
         return [], [issue("课程列表")]
     if not raw:
@@ -83,6 +97,8 @@ def read_progress(client, course: dict) -> dict:
             if not isinstance(done, int) or not isinstance(total, int) or not 0 <= done <= total:
                 raise ValueError
             row.update(done=done, total=total)
+    except AntispiderError:
+        raise
     except READ_ERRORS:
         row["error"] = "任务点读取失败"
     return row
@@ -98,6 +114,8 @@ def read_exams(client) -> tuple[list[dict], list[dict]]:
         if len(rows) != len(raw):
             return rows, [issue("考试", reason="部分行无法识别")]
         return rows, []
+    except AntispiderError:
+        raise
     except READ_ERRORS:
         return [], [issue("考试")]
 
@@ -239,6 +257,8 @@ def fetch_board(client, only_courses=None, *, refresh=False, issues=None, lesson
         hw = client.fetch_deadline_overview(
             courses=courses, issues=problems, refresh=refresh, horizon_days=None
         )
+    except AntispiderError:
+        raise
     except READ_ERRORS:
         hw = []
         problems.append(issue("作业"))
@@ -248,6 +268,8 @@ def fetch_board(client, only_courses=None, *, refresh=False, issues=None, lesson
     problems.extend(errors)
     try:
         progress = client.fetch_progress_overview(courses=courses)
+    except AntispiderError:
+        raise
     except READ_ERRORS:
         progress = []
         problems.append(issue("任务点"))

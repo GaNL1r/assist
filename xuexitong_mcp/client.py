@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import html as html_mod
+import json
 import os
 import re
 import time
@@ -27,7 +28,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
 from .storage import WINDOWS, data_root, read_private, write_private
-from .tasks import course_key, issue, read_progress
+from .tasks import AntispiderError, course_key, issue, read_progress
 
 # ---------------------------------------------------------------- 常量
 
@@ -174,6 +175,32 @@ def _is_antispider_text(body: str) -> bool:
     """响应体是否为 9010 反爬提示页（CDN 202 时靠它区分限流与拦截）。"""
     t = strip_tags(str(body or ""))
     return "9010" in t and "验证码" in t
+
+
+def _is_verification_url(response: requests.Response) -> bool:
+    return any("antispiderShowVerify.ac" in str(url)
+               for url in (response.url, response.headers.get("Location", "")))
+
+
+def _stop_verification_redirect(response, **kwargs):
+    """在 requests 自动跟随重定向之前就停止，不额外请求验证页。"""
+    if _is_verification_url(response):
+        response.close()
+        raise AntispiderError()
+
+
+def _check_antispider(response: requests.Response) -> None:
+    """先识别验证页，避免误判成登录失效或业务空数据。"""
+    if _is_verification_url(response):
+        raise AntispiderError()
+    body = response.text
+    if "9010" not in body:
+        return
+    if response.status_code == 202 and "【9010】" in body:
+        raise AntispiderError()
+    if (response.status_code == 202 or any(x in body for x in ("【9010】", "操作异常", "请输入验证码"))):
+        if _is_antispider_text(body):
+            raise AntispiderError()
 
 
 def sanitize_filename(name: str, fallback: str = "download.bin") -> str:
@@ -442,12 +469,15 @@ class ChaoxingClient:
         """带 UA、重试策略与本地 cookie 的会话。"""
         s = requests.Session()
         s.headers.update({"User-Agent": UA})
+        s.hooks["response"].append(_stop_verification_redirect)
         retry = Retry(total=2, backoff_factor=0.5,
                       status_forcelist=(429, 502, 503, 504),
                       allowed_methods=frozenset(["GET", "POST"]))
         adapter = HTTPAdapter(max_retries=retry)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
+        # 人工提交的验证码只发一次，不能让传输层自动重放。
+        s.mount("https://mooc1.chaoxing.com/html/processVerify.ac", HTTPAdapter(max_retries=0))
         if WINDOWS and load_saved_session:
             # 有效会话可能很久不触发登录，也要在首次启动时迁移旧配置。
             read_private(self.config_file)
@@ -490,6 +520,7 @@ class ChaoxingClient:
             },
             timeout=self.timeout,
         )
+        _check_antispider(r)
         try:
             body = r.json()
             ok = body.get("status") is True
@@ -525,6 +556,7 @@ class ChaoxingClient:
         url = URL_COURSELIST if fid else URL_BASE
         response = self.session.get(url, params=self._course_list_params(fid) if fid else None,
                                     allow_redirects=False, timeout=self.timeout)
+        _check_antispider(response)
         if response.status_code != 200 or self._is_login_redirect(response):
             return False
         if fid:
@@ -552,10 +584,14 @@ class ChaoxingClient:
             try:
                 if self.probe_session():
                     return AuthResult(True, "cookie 有效")
+            except AntispiderError:
+                raise
             except Exception:
                 pass
         try:
             res = self.login()
+        except AntispiderError:
+            raise
         except Exception as e:  # 断网/证书错误/超时：别把异常抛给 MCP 工具层
             return AuthResult(
                 False,
@@ -585,11 +621,13 @@ class ChaoxingClient:
         """目标请求失效时只重登、重试一次，登录页不得交给解析层。"""
         kw.setdefault("timeout", self.timeout)
         response = request(url, **kw)
+        _check_antispider(response)
         if self._is_login_redirect(response):
             result = self.ensure_login(relogin=True)
             if not result.ok:
                 raise RuntimeError("登录态失效且重新登录失败：请重新登录学习通。")
             response = request(url, **kw)
+            _check_antispider(response)
             if self._is_login_redirect(response):
                 self._invalidate_login()
                 raise RuntimeError("登录态失效且重新登录失败：重试后仍需登录，请重新登录学习通。")
@@ -685,6 +723,8 @@ class ChaoxingClient:
             if cur.get("userName"):
                 profile["schoolYear"] = cur.get("schoolYear")
                 profile["semester"] = cur.get("semester")
+        except AntispiderError:
+            raise
         except Exception:
             pass
         return profile
@@ -781,6 +821,8 @@ class ChaoxingClient:
             visited.add(key)
             try:
                 items = self.fetch_materials(c, folder_id, enc)
+            except AntispiderError:
+                raise
             except Exception:
                 return  # 个别文件夹无权限不影响整体搜索
             for it in items:
@@ -808,9 +850,9 @@ class ChaoxingClient:
         import random
         t = random.randint(0, 2147483647)
         r = self.session.get(f"https://mooc1.chaoxing.com/processVerifyPng.ac?t={t}",
-                             headers={"Referer": URL_ANTISPIDER}, timeout=self.timeout)
+                             headers={"Referer": URL_ANTISPIDER}, timeout=self.timeout, allow_redirects=False)
         self._save_cookies()
-        if r.status_code != 200 or not r.content:
+        if r.status_code != 200 or not r.content.startswith(b"\x89PNG\r\n\x1a\n"):
             return False
         with open(save_path, "wb") as f:
             f.write(r.content)
@@ -818,14 +860,35 @@ class ChaoxingClient:
 
     def submit_antispider_captcha(self, code: str) -> bool:
         """提交人工输入的 4 位验证码。返回 True=校验通过（拦截解除）。"""
-        r = self.session.post(
-            "https://mooc1.chaoxing.com/html/processVerify.ac",
-            data={"app": "0", "ucode": code.strip()},
-            headers={"Referer": URL_ANTISPIDER,
-                     "Origin": "https://mooc1.chaoxing.com"},
-            timeout=self.timeout)
-        # 校验通过返回非 9010 页；失败仍是同一个提示页（并换一张验证码）
-        return not _is_antispider_text(r.text)
+        try:
+            r = self.session.post(
+                "https://mooc1.chaoxing.com/html/processVerify.ac",
+                data={"app": "0", "ucode": code.strip()},
+                headers={"Referer": URL_ANTISPIDER,
+                         "Origin": "https://mooc1.chaoxing.com"},
+                timeout=self.timeout, allow_redirects=False)
+        except AntispiderError:
+            return False
+        # 失败、登录跳转或异常响应均不算验证成功。
+        if r.status_code != 200 or not r.text.strip() or self._is_login_redirect(r):
+            return False
+        try:
+            _check_antispider(r)
+        except AntispiderError:
+            return False
+        body = r.text.strip()
+        if body.startswith("{"):
+            try:
+                result = json.loads(body)
+            except ValueError:
+                return False
+            if not any(result.get(key) is True for key in ("status", "success", "result")):
+                return False
+        elif body.lower() not in ("true", "1", "success", "ok", "验证成功", "验证通过"):
+            # 不把普通 HTML、错误页或未知的 200 当成解除风控。
+            return False
+        self._save_cookies()
+        return True
 
     def download_material(self, c: dict, data_id: int, save_dir: str,
                           filename: str = "") -> dict:
@@ -845,10 +908,7 @@ class ChaoxingClient:
         if not cdn:
             raise RuntimeError("下载接口未返回 CDN 地址")
         if is_antispider_location(cdn):
-            raise RuntimeError(
-                "触发学习通反爬拦截（9010）：下载操作被要求人机验证。"
-                "解除方式：调用 fetch_antispider_captcha 取验证码图片，"
-                "人工识读后 submit_antispider_captcha(四位码)，再重试下载")
+            raise AntispiderError()
         os.makedirs(save_dir, exist_ok=True)
         cd = ""
         total = 0
@@ -856,6 +916,8 @@ class ChaoxingClient:
         for attempt in (1, 2):   # CDN 偶发 202（限流）——歇一下重试一次
             with self.session.get(cdn, headers={"Referer": "https://pan-yz.chaoxing.com/"},
                                   stream=True, timeout=DOWNLOAD_TIMEOUT) as r2:
+                if _is_verification_url(r2):
+                    raise AntispiderError()
                 if r2.status_code == 200:
                     cd = r2.headers.get("Content-Disposition", "")
                     fname = filename or parse_cd_filename(cd) or f"{data_id}.bin"
@@ -866,11 +928,7 @@ class ChaoxingClient:
                                 f.write(chunk)
                                 total += len(chunk)
                     return {"path": path, "size": total}
-                if _is_antispider_text(r2.text[:2000]):
-                    raise RuntimeError(
-                        "触发学习通反爬拦截（9010）：下载操作被要求人机验证。"
-                        "解除方式：调用 fetch_antispider_captcha 取验证码图片，"
-                        "人工识读后 submit_antispider_captcha(四位码)，再重试下载")
+                _check_antispider(r2)
             if attempt == 1:
                 _t.sleep(1.5)
         raise RuntimeError(f"CDN 下载失败: HTTP {r2.status_code}（连试两次；"
@@ -1013,6 +1071,8 @@ class ChaoxingClient:
                     scanned[key] = hw
                 if hw.get("partial"):
                     report("作业", co, "部分条目无法识别")
+            except AntispiderError:
+                raise
             except Exception:
                 report("作业", co)
                 continue
@@ -1046,6 +1106,8 @@ class ChaoxingClient:
                                 raise ValueError
                         elif not any(detail.values()) and "作业详情" not in response.text:
                             raise ValueError
+                    except AntispiderError:
+                        raise
                     except Exception:
                         row["detail_error"] = True
                         report("作业详情", co, "截止时间未能确认")

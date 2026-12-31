@@ -52,6 +52,7 @@ from assistant.ui.detail_bridge import DetailBridge  # noqa: E402
 from assistant.ui.shu import ShuBridge  # noqa: E402
 from assistant.ui.shell_window import ShellWindow  # noqa: E402
 from assistant.ui.window_motion import WindowMotion, place_floating  # noqa: E402
+from xuexitong_mcp.client import AntispiderError  # noqa: E402
 from assistant.learning_account import LearningAccount, LOGIN_GUIDE  # noqa: E402
 from assistant.ui.learning_account import LearningAccountBridge  # noqa: E402
 
@@ -147,6 +148,8 @@ class ScanWorker(QObject):
     startup_trigger = Signal(bool)
     account_state = Signal(dict)
     account_done = Signal(dict, bool, str)
+    captcha_ready = Signal(str)
+    captcha_done = Signal(bool)
 
     def __init__(self, client, store, notifier, settings, *, account=None):
         super().__init__()
@@ -180,6 +183,8 @@ class ScanWorker(QObject):
         if ok:
             self.client = self.watcher.client = self.account.client
             self.watcher.fresh_deadlines = []
+        if self.store.antispider_paused:
+            self._save_pause()
         self.account_done.emit(self.account.state(), ok, message)
         if ok:
             self.account.message = ""
@@ -191,6 +196,35 @@ class ScanWorker(QObject):
         if ok:
             self.watcher.fresh_deadlines = []
         self.account_done.emit(self.account.state(), ok, message)
+
+    @Slot()
+    def fetch_captcha(self):
+        if not self.stopping:
+            self.captcha_ready.emit(self.account.fetch_captcha())
+
+    @Slot()
+    def clear_captcha(self):
+        self.account.clear_captcha()
+
+    @Slot(str)
+    def verify_captcha(self, code):
+        if self.stopping:
+            return
+        try:
+            ok = self.account.verify_captcha(code)
+        except Exception:
+            ok = False
+        self.captcha_done.emit(ok)
+        if ok:
+            self._on_hw_request()
+
+    def _save_pause(self):
+        """发布暂停状态，不再用普通失败提示覆盖上次缓存。"""
+        try:
+            self.store.save()
+        except Exception:
+            log.warning("没能保存暂停状态，本次运行仍会暂停巡检")
+        self.hw_ready.emit()
 
     def _can_sync(self) -> bool:
         return not self.stopping and (self.account is None or self.account.can_sync())
@@ -212,16 +246,20 @@ class ScanWorker(QObject):
     @Slot()
     def _on_hw_request(self) -> None:
         if not self._can_sync():
-            self.watcher._failed_login()
+            if not self.store.antispider_paused:
+                self.watcher._failed_login()
             self.hw_ready.emit()
             return
         try:
             self.watcher.refresh_tasks(stop_check=lambda: self.stopping)
+            if self.account:
+                self.account.clear_captcha()
             self.store.save()
         except Exception:
             log.warning("待办刷新失败")
             from xuexitong_mcp.tasks import issue
-            self.store.set_deadlines([], [issue("同步")])
+            if not self.store.antispider_paused:
+                self.store.set_deadlines([], [issue("同步")])
         finally:
             self._report_login()
             self.hw_ready.emit()
@@ -232,7 +270,7 @@ class ScanWorker(QObject):
 
         同类请求在跑时直接忽略（任务点逐课查询要十几秒，连点会叠加）。
         """
-        if not self._can_sync():
+        if self.store.antispider_paused or not self._can_sync():
             self.extras_ready.emit(kind, False)
             return
         if kind in self._extra_busy:
@@ -240,17 +278,21 @@ class ScanWorker(QObject):
         self._extra_busy.add(kind)
         ok = True
         try:
-            if kind == "exams" or kind == "exams_progress":
-                self.watcher._scan_exams(manual=True)
-                ok = not any(e["source"] == "考试" for e in self.store.task_issues())
-                if kind == "exams_progress":
-                    ok = self.watcher.refresh_progress(lambda: self.stopping, force=True) and ok
-            elif kind == "notices":
-                items = self.client.fetch_notices(limit=30)
-                self.store.set_notices(items if isinstance(items, list) else [])
-            elif kind == "progress":
-                ok = self.watcher.refresh_progress(stop_check=lambda: self.stopping, force=True)
+            with self.store.protect_scan():
+                if kind == "exams" or kind == "exams_progress":
+                    self.watcher._scan_exams(manual=True)
+                    ok = not any(e["source"] == "考试" for e in self.store.task_issues())
+                    if kind == "exams_progress":
+                        ok = self.watcher.refresh_progress(lambda: self.stopping, force=True) and ok
+                elif kind == "notices":
+                    items = self.client.fetch_notices(limit=30)
+                    self.store.set_notices(items if isinstance(items, list) else [])
+                elif kind == "progress":
+                    ok = self.watcher.refresh_progress(stop_check=lambda: self.stopping, force=True)
             self.store.save()
+        except AntispiderError:
+            self._save_pause()
+            ok = False
         except Exception:
             log.debug("详情数据刷新失败")
             ok = False
@@ -263,7 +305,7 @@ class ScanWorker(QObject):
         if self._busy:
             log.info("上一轮还没跑完，跳过本次触发")
             return
-        if not self._can_sync():
+        if self.store.antispider_paused or not self._can_sync():
             return
         self._busy = self._scanned = True
         try:
@@ -271,7 +313,8 @@ class ScanWorker(QObject):
         except Exception:
             log.warning("巡检没有完成")
             from xuexitong_mcp.tasks import issue
-            self.store.set_deadlines([], [issue("同步")])
+            if not self.store.antispider_paused:
+                self.store.set_deadlines([], [issue("同步")])
             self.hw_ready.emit()
         finally:
             self._busy = False
@@ -294,6 +337,9 @@ class ScanWorker(QObject):
 
         events = self.watcher.scan_once(
             full=full, stop_check=lambda: self.stopping)
+        if self.store.antispider_paused:
+            self._save_pause()
+            return
         highs = [e for e in events if e.get("priority") == "high"
                  and not e.get("silent")]
         if highs:
@@ -660,6 +706,14 @@ class App(QObject):
     def _wire(self) -> None:
         self.learning_account.login_requested.connect(self.worker.login_account)
         self.learning_account.logout_requested.connect(self.worker.logout_account)
+        self.learning_account.captcha_requested.connect(self.worker.fetch_captcha)
+        self.learning_account.verify_requested.connect(self.worker.verify_captcha)
+        self.learning_account.clear_requested.connect(self.worker.clear_captcha)
+        self.worker.captcha_ready.connect(self.learning_account.show_captcha)
+        self.worker.captcha_done.connect(self.learning_account.finish_captcha)
+        self.worker_thread.finished.connect(self.worker.clear_captcha)
+        self.worker.account_state.connect(self._update_scan_timer)
+        self.worker.account_done.connect(self._update_scan_timer)
         self.worker.account_state.connect(self.learning_account.sync_state)
         self.worker.account_done.connect(self.learning_account.finish)
         self.worker.account_done.connect(self._on_account_done)
@@ -675,6 +729,14 @@ class App(QObject):
         self.worker.extras_ready.connect(self._on_extras_ready)
         self.detail_bridge.hwChanged.connect(self._refresh_desktop)
 
+    @Slot(dict)
+    def _update_scan_timer(self, state):
+        if state.get("paused"):
+            self.timer.stop()
+        elif self._scan_paused and not self.worker.stopping:
+            self.timer.start()
+        self._scan_paused = bool(state.get("paused"))
+
     @Slot(dict, bool, str)
     def _on_account_done(self, _state: dict, ok: bool, _message: str) -> None:
         if ok:
@@ -686,6 +748,7 @@ class App(QObject):
         self.detail_bridge.set_refreshing(False)
         self._push_extras()
         self.detail_bridge.settingsApplied.emit(
+            "请到设置 → 学习通账号完成验证" if self.store.antispider_paused else
             "已刷新" if ok else "刷新失败，稍后再试" if self.learning_account.state["loggedIn"]
             else LOGIN_GUIDE)
 
@@ -717,9 +780,11 @@ class App(QObject):
         """周期 + 补跑：启动时距 last_scan 超一个周期立即扫。"""
         self.worker_thread.start()
         interval = max(5, self.settings.get("scan_interval_min", 30)) * 60 * 1000
-        self.timer = QTimer(interval=interval, timeout=self.scan_now)
-        self.timer.start()
-        if not startup_scan:
+        self.timer = QTimer(interval=interval, timeout=self._auto_scan)
+        self._scan_paused = self.store.antispider_paused
+        if not self._scan_paused:
+            self.timer.start()
+        if not startup_scan or self.store.antispider_paused:
             return
 
         from datetime import datetime as _dt
@@ -779,7 +844,14 @@ class App(QObject):
 
     # ---------- 动作 ----------
 
+    def _auto_scan(self):
+        if not self.store.antispider_paused:
+            self.worker.trigger.emit(False)
+
     def scan_now(self) -> None:
+        if self.store.antispider_paused:
+            self.show_detail("设置")
+            return
         self.worker.trigger.emit(False)   # 反馈=小窗同步图标旋转，不发托盘气泡
 
     def show_detail(self, tab: str = "") -> None:
@@ -796,7 +868,7 @@ class App(QObject):
         QMetaObject.invokeMethod(self.detail_win, "requestOpen")
         self.detail_win.raise_()
         self.detail_win.requestActivate()
-        if idx == 1 and not self.store.last_scan and not self.bridge.scanning:
+        if idx == 1 and not self.store.antispider_paused and not self.store.last_scan and not self.bridge.scanning:
             self.detail_bridge.refreshHw()
         self.detail_bridge.set_timeline(self.store.timeline(limit=60))
         self._push_extras()
@@ -820,6 +892,7 @@ class App(QObject):
     def _on_detail_visibility(self, visible: bool) -> None:
         if visible:
             return
+        self.learning_account.close_captcha()
         self._detail_pos = (int(self.detail_win.x()), int(self.detail_win.y()))
         if self._mini_visible_before_detail:
             self._show_widget()
