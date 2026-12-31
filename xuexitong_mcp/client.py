@@ -189,6 +189,9 @@ def _is_verification_url(response: requests.Response) -> bool:
 
 def _stop_verification_redirect(response, **kwargs):
     """在 requests 自动跟随重定向之前就停止，不额外请求验证页。"""
+    # 本人主动取图时先直达验证页；业务请求的跳转仍在跟随前拦截。
+    if response.url == URL_ANTISPIDER and not response.headers.get("Location"):
+        return
     if _is_verification_url(response):
         response.close()
         raise AntispiderError()
@@ -853,12 +856,23 @@ class ChaoxingClient:
         （如 xxt download 存图后带 --code 重跑）才对得上号。
         """
         import random
-        t = random.randint(0, 2147483647)
-        r = self.session.get(f"https://mooc1.chaoxing.com/processVerifyPng.ac?t={t}",
-                             headers={"Referer": URL_ANTISPIDER}, timeout=self.timeout, allow_redirects=False)
-        self._save_cookies()
-        if r.status_code != 200 or not r.content.startswith(b"\x89PNG\r\n\x1a\n"):
+        # 重启后扁平化的 Cookie 可能缺少 mooc1 本域会话，先在同一 Session 初始化。
+        try:
+            page = self.session.get(URL_ANTISPIDER, timeout=self.timeout, allow_redirects=False)
+            if page.status_code not in (200, 202) or self._is_login_redirect(page):
+                return False
+            t = random.randint(0, 2147483647)
+            r = self.session.get(f"https://mooc1.chaoxing.com/processVerifyPng.ac?t={t}",
+                                 headers={"Referer": URL_ANTISPIDER}, timeout=self.timeout,
+                                 allow_redirects=False)
+        except AntispiderError:
             return False
+        if r.status_code != 200 or self._is_login_redirect(r):
+            return False
+        if not r.content.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
+            return False
+        # 只写磁盘快照，不重载扁平化 Cookie，保留当前主机域 JSESSIONID。
+        self._save_cookies()
         with open(save_path, "wb") as f:
             f.write(r.content)
         return True

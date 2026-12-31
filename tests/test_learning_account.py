@@ -13,7 +13,7 @@ import requests
 from assistant.learning_account import LOGIN_GUIDE, DesktopClient, LearningAccount, mask_phone
 from assistant.store import Store
 from xuexitong_mcp import storage
-from xuexitong_mcp.client import AuthResult, URL_BASE, URL_COURSELIST, URL_LOGIN, URL_STUMIDDLE, aes_decrypt
+from xuexitong_mcp.client import AuthResult, URL_BASE, URL_COURSELIST, URL_LOGIN, URL_STUMIDDLE, URL_ANTISPIDER, aes_decrypt
 
 PHONE = "13800001234"
 PASSWORD = "dummy-password"
@@ -221,18 +221,20 @@ class LearningAccountTests(unittest.TestCase):
         worker.captcha_done.connect(bridge.finish_captcha)
         worker.account_state.connect(bridge.sync_state)
         worker.watcher.refresh_tasks = Mock()
-        client.session.get = Mock(return_value=Mock(status_code=200, content=b"\x89PNG\r\n\x1a\nfictional"))
+        page = Mock(status_code=202, url=URL_ANTISPIDER, headers={}, text="【9010】请输入验证码")
+        image = Mock(status_code=200, url=URL_STUMIDDLE, headers={}, text="", content=b"\x89PNG\r\n\x1a\nfictional")
+        client.session.get = Mock(side_effect=lambda url, **kwargs: page if url == URL_ANTISPIDER else image)
         client.session.post = Mock()
         for body in ("验证码错误", '{"success":false}', "操作异常", "", "<html>错误页</html>"):
             client.session.post.return_value = Mock(status_code=200, text=body, url=URL_STUMIDDLE, headers={})
             self.assertFalse(client.submit_antispider_captcha("1234"))
         client.session.post.reset_mock()
         client.session.post.return_value = Mock(status_code=202, text="【9010】", url=URL_STUMIDDLE, headers={})
-        client.session.get.return_value.content = b"<html>fictional error</html>"
+        image.content = b"<html>fictional error</html>"
         bridge.get_captcha()
         self.assertFalse(bridge.state["captcha"])
         self.assertIsNone(account._captcha_dir)
-        client.session.get.return_value.content = b"\x89PNG\r\n\x1a\nfictional"
+        image.content = b"\x89PNG\r\n\x1a\nfictional"
         client.session.get.reset_mock()
         bridge.get_captcha()
         first = Path(QUrl(bridge.state["captcha"]).toLocalFile())
@@ -245,7 +247,7 @@ class LearningAccountTests(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertTrue(self.store.antispider_paused)
         worker.watcher.refresh_tasks.assert_not_called()
-        client.session.get.assert_called_once()
+        self.assertEqual(client.session.get.call_count, 2)
         bridge.get_captcha()
         second = Path(QUrl(bridge.state["captcha"]).toLocalFile())
         self.assertNotEqual(first, second)

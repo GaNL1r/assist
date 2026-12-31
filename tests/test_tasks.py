@@ -11,6 +11,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from assistant.snapshot import task_view
 from assistant.store import Store
@@ -405,6 +407,64 @@ class TaskTests(TemporaryHome):
         client.session.get = Mock(return_value=Mock(status_code=200, url=URL_COURSELIST,
                                                      headers={}, text="暂无课程"))
         self.assertTrue(client.probe_session())
+
+    def test_9010_cold_session_initializes_page_and_keeps_host_cookie(self):
+        client = ChaoxingClient(load_saved_session=False)
+        jar = client.session.cookies
+        jar.set("JSESSIONID", "shared-demo", domain=".chaoxing.com")
+        path = self.home / "image.png"
+        calls = []
+
+        def send(request, **kwargs):
+            calls.append(request.url)
+            response = requests.Response()
+            response.request = request
+            response.url = request.url
+            response.status_code = 200
+            if request.url == URL_ANTISPIDER:
+                response.status_code = 202
+                response._content = "【9010】请输入验证码".encode()
+                jar.set("JSESSIONID", "host-demo", domain="mooc1.chaoxing.com")
+            else:
+                self.assertIn("JSESSIONID=host-demo", request.headers["Cookie"])
+                self.assertEqual(request.headers["Referer"], URL_ANTISPIDER)
+                response._content = b"\x89PNG\r\n\x1a\nexample" if request.method == "GET" else b'{"result":1}'
+            return response
+
+        with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=send):
+            self.assertTrue(client.fetch_antispider_captcha(str(path)))
+            self.assertIs(client.session.cookies, jar)
+            self.assertEqual(jar.get("JSESSIONID", domain="mooc1.chaoxing.com"), "host-demo")
+            self.assertTrue(client.submit_antispider_captcha("aB3k"))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], URL_ANTISPIDER)
+        self.assertTrue(calls[1].startswith("https://mooc1.chaoxing.com/processVerifyPng.ac?t="))
+        self.assertEqual(path.read_bytes(), b"\x89PNG\r\n\x1a\nexample")
+
+    def test_9010_captcha_image_allowlist_and_login_redirects(self):
+        client = ChaoxingClient(load_saved_session=False)
+        page = Mock(status_code=200, url=URL_ANTISPIDER, headers={}, text="验证页")
+        image = Mock(status_code=200, url=URL_STUMIDDLE, headers={}, text="")
+        path = self.home / "image.png"
+        for prefix in (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"<html>", b"", b"GIF00a"):
+            with self.subTest(prefix=prefix):
+                image.content = prefix + b"example"
+                client.session.get = Mock(side_effect=[page, image])
+                ok = client.fetch_antispider_captcha(str(path))
+                self.assertEqual(ok, prefix not in (b"<html>", b"", b"GIF00a"))
+                self.assertEqual(path.exists(), ok)
+                if ok:
+                    self.assertEqual(path.read_bytes(), image.content)
+                    path.unlink()
+                for call in client.session.get.call_args_list:
+                    self.assertFalse(call.kwargs["allow_redirects"])
+        login = Mock(status_code=302, url=URL_ANTISPIDER, text="",
+                     headers={"Location": "https://passport2.chaoxing.com/login"})
+        for responses in ([login], [page, login]):
+            client.session.get = Mock(side_effect=responses)
+            self.assertFalse(client.fetch_antispider_captcha(str(path)))
+            self.assertEqual(client.session.get.call_count, len(responses))
+            self.assertFalse(path.exists())
 
     def test_9010_captcha_input_and_json_result(self):
         client = ChaoxingClient()
