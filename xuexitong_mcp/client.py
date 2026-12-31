@@ -29,7 +29,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
 from .storage import WINDOWS, data_root, read_private, write_private
-from .tasks import AntispiderError, course_key, issue, read_progress
+from .tasks import AntispiderError, course_key, issue, read_progress, wait_between_requests
 
 # ---------------------------------------------------------------- 常量
 
@@ -979,6 +979,12 @@ class ChaoxingClient:
         raise RuntimeError(f"CDN 下载失败: HTTP {r2.status_code}（连试两次；"
                            f"可能被限流，稍后再试）")
 
+    def _cached_homework(self, c: dict, now: float) -> dict | None:
+        cached = self._hw_cache.get((c["courseid"], c["clazzid"]))
+        if cached and now - cached[0] < HOMEWORK_CACHE_TTL:
+            return cached[1]
+        return None
+
     def fetch_homework(self, c: dict, refresh: bool = False) -> dict:
         """作业列表：{progress: (done,total)|None,
         items: [{index, title, status, url}]}，url 供 fetch_homework_detail 使用。
@@ -988,9 +994,9 @@ class ChaoxingClient:
         """
         key = (c["courseid"], c["clazzid"])
         now = time.time()
-        cached = self._hw_cache.get(key)
-        if not refresh and cached and now - cached[0] < HOMEWORK_CACHE_TTL:
-            return cached[1]
+        cached = self._cached_homework(c, now) if not refresh else None
+        if cached is not None:
+            return cached
         page = self.fetch_course_page(c)
         work_enc = hidden_value(page, "workEnc")
         openc = hidden_value(page, "openc")
@@ -1099,12 +1105,19 @@ class ChaoxingClient:
         today = datetime.now(_TZ_CN).date()
         horizon = today + timedelta(days=max(1, horizon_days)) if horizon_days is not None else None
         rows: list[dict] = []
+        requested_list = requested_detail = False
         for co in courses:
             if stop_check and stop_check():
                 raise InterruptedError
+            key = course_key(co)
+            reused = scanned is not None and key in scanned
+            if not reused and (refresh or self._cached_homework(co, time.time()) is None):
+                if requested_list:
+                    wait_between_requests(0.8, stop_check)
+                requested_list = True
+                requested_detail = False
             try:
-                key = course_key(co)
-                if scanned is not None and key in scanned:
+                if reused:
                     hw = scanned[key]
                 else:
                     if scanned is not None:
@@ -1140,6 +1153,9 @@ class ChaoxingClient:
                                         f"?courseid={co['courseid']}&clazzid={co['clazzid']}"
                                         f"&cpi={co['cpi']}&ismooc2=1&v=2")
                 if row["url"]:
+                    if requested_detail:
+                        wait_between_requests(0.4, stop_check)
+                    requested_detail = True
                     try:
                         response = self.get(url)
                         response.raise_for_status()

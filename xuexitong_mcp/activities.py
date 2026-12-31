@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from .tasks import AntispiderError, READ_ERRORS, course_key, issue
+from .tasks import AntispiderError, READ_ERRORS, course_key, issue, wait_between_requests
 
 SOURCES = ("课堂活动", "任务包")
 _CN = timezone(timedelta(hours=8))
@@ -72,7 +72,9 @@ def _ongoing(item: dict, source: str) -> str | None:
 def read_activities(client, courses, stop_check=None) -> tuple[list[dict], list[dict]]:
     """每门课程只各查一次列表；失败按班级及来源汇总，可精确保留旧缓存。"""
     items, problems = [], []
-    for course in courses:
+    for index, course in enumerate(courses):
+        if index:
+            wait_between_requests(0.4, stop_check)
         for source in SOURCES:
             if stop_check and stop_check():
                 raise InterruptedError

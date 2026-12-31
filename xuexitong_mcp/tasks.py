@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from time import sleep
 
 # 网络、HTTP、页面结构和字段解析错误只影响当前来源。requests 的网络异常继承 OSError。
 READ_ERRORS = (
@@ -24,6 +25,22 @@ class AntispiderError(RuntimeError):
 
 
 ANTISPIDER_HINT = "学习通触发 9010 验证，已暂停自动巡检。请到「设置 → 学习通账号」看图验证后再刷新。"
+
+
+def wait_between_requests(seconds: float, stop_check=None) -> None:
+    """只在下一次请求前等待；退出时最多等一个 100ms 小段。"""
+    if stop_check is None:
+        sleep(seconds)
+        return
+    remaining = round(seconds * 1000)
+    while remaining > 0:
+        if stop_check():
+            raise InterruptedError
+        step = min(100, remaining)
+        sleep(step / 1000)
+        remaining -= step
+    if stop_check():
+        raise InterruptedError
 
 
 def course_key(course: dict) -> str:

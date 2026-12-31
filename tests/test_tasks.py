@@ -6,10 +6,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import requests
 
@@ -225,6 +226,12 @@ class FakeClient(ChaoxingClient):
 
 
 class TaskTests(TemporaryHome):
+    def setUp(self):
+        super().setUp()
+        sleeper = patch("xuexitong_mcp.tasks.sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
+
     def test_other_platforms_never_persist_new_credentials(self):
         with patch.object(storage, "WINDOWS", False):
             for name in ("config.json", "session_cookies.json", "settings.json"):
@@ -256,16 +263,83 @@ class TaskTests(TemporaryHome):
         self.assertEqual(b["urgent"], 2)
         self.assertTrue(b["complete"])
 
+    def test_deadline_pacing_only_before_real_requests(self):
+        client = FakeClient()
+        third = dict(A, clazzid="3")
+        client.fetch_homework = Mock(return_value={"items": []})
+        client.fetch_deadline_overview(courses=[A, B, third], scanned={"10|2": {"items": []}})
+        self.assertEqual(client.fetch_homework.call_args_list, [call(A), call(third)])
+        self.assertEqual(self.sleep.call_args_list, [call(0.8)])
+        self.sleep.reset_mock()
+        client.fetch_deadline_overview(courses=[A, B], scanned={"10|1": None, "10|2": {"items": []}})
+        self.sleep.assert_not_called()
+        client._hw_cache[(A["courseid"], A["clazzid"])] = (time.time(), {"items": []})
+        client.fetch_deadline_overview(courses=[A, B])
+        self.sleep.assert_not_called()
+        client.fetch_deadline_overview(courses=[A, B], refresh=True)
+        self.sleep.assert_called_once_with(0.8)
+
+    def test_deadline_detail_pacing_skips_submitted_and_missing_links(self):
+        client = FakeClient()
+        client.get = Mock(return_value=Mock(text="作业详情"))
+        items = [{"title": title, "status": status, "url": url} for title, status, url in (
+            ("甲", "未交", "https://example.invalid/a"), ("乙", "待批阅", "https://example.invalid/b"),
+            ("丙", "未交", ""), ("丁", "未交", "https://example.invalid/d"))]
+        client.fetch_deadline_overview(courses=[A], scanned={"10|1": {"items": items}})
+        self.assertEqual(client.get.call_count, 2)
+        self.sleep.assert_called_once_with(0.4)
+        self.sleep.reset_mock()
+        client.get.reset_mock()
+        with self.assertRaises(InterruptedError):
+            client.fetch_deadline_overview(courses=[A], scanned={"10|1": {"items": items}},
+                                           stop_check=lambda: self.sleep.called)
+        self.sleep.assert_called_once_with(0.1)
+        client.get.assert_called_once_with("https://example.invalid/a")
+
+    def test_activity_pacing_and_stop_during_wait(self):
+        client = FakeClient()
+        client.fetch_activity_list = Mock(return_value={"data": []})
+        read_activities(client, [A, B, dict(A, clazzid="3")])
+        self.assertEqual(self.sleep.call_args_list, [call(0.4), call(0.4)])
+        self.sleep.reset_mock()
+        client.fetch_activity_list.reset_mock()
+        with self.assertRaises(InterruptedError):
+            read_activities(client, [A, B], lambda: self.sleep.called)
+        self.sleep.assert_called_once_with(0.1)
+        self.assertEqual(client.fetch_activity_list.call_count, 2)
+        self.sleep.reset_mock()
+        with self.assertRaises(InterruptedError):
+            client.fetch_deadline_overview(courses=[A, B], stop_check=lambda: self.sleep.called)
+        self.sleep.assert_called_once_with(0.1)
+        self.assertEqual(client.calls, [("1", False)])
+
+    def test_manual_refresh_skips_progress_even_on_first_use_and_releases_pause(self):
+        client = FakeClient()
+        store = Store(self.path)
+        watcher = Watcher(client, store)
+        watcher.refresh_progress = Mock()
+        store.set_antispider_paused(True)
+        watcher.refresh_tasks()
+        self.assertFalse(store.antispider_paused)
+        self.assertFalse(store.progress_date)
+        store.set_progress([{"course": "示例", "done": 1, "total": 2}])
+        original = store.get_progress()
+        watcher.refresh_tasks()
+        watcher.refresh_progress.assert_not_called()
+        self.assertEqual(store.get_progress(), original)
+
     def test_partial_and_retry(self):
         client = FakeClient()
         watcher = Watcher(client, Store(self.path))
         with patch("assistant.watcher.time.sleep"):
+            watcher.refresh_progress()
             watcher.refresh_tasks()
             self.assertTrue(client.refreshed)
             self.assertEqual(client.calls, [("1", True), ("2", True)])
             self.assertTrue(task_view(watcher.store, NOW)["complete"])
             client.fail = True
             watcher.refresh_tasks()
+            watcher.refresh_progress(force=True)
             watcher.store.save()
             view = task_view(Store(self.path), NOW)
             self.assertFalse(view["complete"])
@@ -279,6 +353,7 @@ class TaskTests(TemporaryHome):
             self.assertEqual(len(watcher.fresh_deadlines), 1)
             client.fail = False
             watcher.refresh_tasks()
+            watcher.refresh_progress(force=True)
             recovered = task_view(watcher.store, NOW)
             self.assertTrue(recovered["complete"])
             self.assertFalse(any(r["stale"] for r in recovered["items"]))
@@ -631,15 +706,15 @@ class TaskTests(TemporaryHome):
         watcher.refresh_tasks()
         old = store.get_deadlines()
         client.fetch_homework = Mock(return_value={"items": []})
-        client.fetch_chapters = Mock(side_effect=AntispiderError())
+        client.fetch_exams = Mock(side_effect=AntispiderError())
         with patch("assistant.watcher.time.sleep"):
             watcher.refresh_tasks()
-            client.fetch_chapters.assert_called_once()
+            client.fetch_exams.assert_called_once()
             self.assertTrue(store.antispider_paused)
             self.assertEqual(store.get_deadlines(), old)
             self.assertEqual(watcher.fresh_deadlines, [])
             self.assertFalse(store.last_scan)
-            client.fetch_chapters = Mock(return_value={"progress": (1, 2)})
+            client.fetch_exams = Mock(return_value=[])
             watcher.refresh_tasks()
             self.assertFalse(store.antispider_paused)
             self.assertEqual(store.get_deadlines(), [])
@@ -828,6 +903,7 @@ class TaskTests(TemporaryHome):
                 # 手动刷新和巡检都复用本轮一次列表请求（包括旧关闭标记）。
                 with patch("assistant.watcher.time.sleep"):
                     if full is None:
+                        watcher.refresh_progress()
                         watcher.refresh_tasks()
                     else:
                         watcher.scan_once(full=full)

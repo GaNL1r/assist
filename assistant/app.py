@@ -53,6 +53,7 @@ from assistant.ui.shu import ShuBridge  # noqa: E402
 from assistant.ui.shell_window import ShellWindow  # noqa: E402
 from assistant.ui.window_motion import WindowMotion, place_floating  # noqa: E402
 from xuexitong_mcp.client import AntispiderError  # noqa: E402
+from xuexitong_mcp.tasks import wait_between_requests  # noqa: E402
 from assistant.learning_account import LearningAccount, LOGIN_GUIDE  # noqa: E402
 from assistant.ui.learning_account import LearningAccountBridge  # noqa: E402
 
@@ -216,6 +217,10 @@ class ScanWorker(QObject):
             ok = False
         self.captcha_done.emit(ok)
         if ok:
+            try:
+                wait_between_requests(1.5, lambda: self.stopping)
+            except InterruptedError:
+                return
             self._on_hw_request()
 
     def _save_pause(self):

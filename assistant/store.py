@@ -534,7 +534,7 @@ class Store:
         with self._lock:
             return list(self._data.get("activities_cache", {}).get("rows", []))
 
-    def task_issues(self, *, include_pause=True) -> list[dict]:
+    def task_issues(self, *, include_pause=True, include_progress=True) -> list[dict]:
         """各类数据独立记录读取结果，首次同步前不能显示全部完成。"""
         from xuexitong_mcp.tasks import ANTISPIDER_HINT, issue
         with self._lock:
@@ -543,6 +543,8 @@ class Store:
             issues = []
             for name, label in (("deadlines", "作业"), ("exams", "考试"),
                                 ("progress", "任务点"), ("activities", "课程活动")):
+                if name == "progress" and not include_progress:
+                    continue
                 cache = self._data.get(name + "_cache")
                 if not cache or "issues" not in cache:
                     issues.append(issue(label, reason="尚未同步"))

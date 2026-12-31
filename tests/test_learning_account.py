@@ -202,6 +202,17 @@ class LearningAccountTests(unittest.TestCase):
         self.assertEqual(self.store.custom_todos()[0]["title"], "虚构的个人待办")
         self.assertEqual(self.store.get_display_exams()[0]["name"], "虚构教务考试")
 
+    def test_9010_verification_buffer_stops_before_refresh_on_exit(self):
+        from assistant.app import ScanWorker
+
+        worker = ScanWorker(self.account.client, self.store, Mock(), {}, account=self.account)
+        worker.account.verify_captcha = Mock(return_value=True)
+        worker.watcher.refresh_tasks = Mock()
+        with patch("xuexitong_mcp.tasks.sleep", side_effect=lambda _: setattr(worker, "stopping", True)) as sleep:
+            worker.verify_captcha("aB3k")
+        sleep.assert_called_once_with(0.1)
+        worker.watcher.refresh_tasks.assert_not_called()
+
     def test_9010_manual_image_and_verification_use_current_session(self):
         from PySide6.QtCore import QUrl
         from assistant.app import ScanWorker
@@ -220,7 +231,8 @@ class LearningAccountTests(unittest.TestCase):
         worker.captcha_ready.connect(bridge.show_captcha)
         worker.captcha_done.connect(bridge.finish_captcha)
         worker.account_state.connect(bridge.sync_state)
-        worker.watcher.refresh_tasks = Mock()
+        sleeper = self.stack.enter_context(patch("xuexitong_mcp.tasks.sleep"))
+        worker.watcher.refresh_tasks = Mock(side_effect=lambda **kwargs: self.assertEqual(sleeper.call_count, 15))
         page = Mock(status_code=202, url=URL_ANTISPIDER, headers={}, text="【9010】请输入验证码")
         image = Mock(status_code=200, url=URL_STUMIDDLE, headers={}, text="", content=b"\x89PNG\r\n\x1a\nfictional")
         client.session.get = Mock(side_effect=lambda url, **kwargs: page if url == URL_ANTISPIDER else image)
@@ -262,6 +274,7 @@ class LearningAccountTests(unittest.TestCase):
         self.assertFalse(bridge.state["paused"])
         self.assertFalse(self.store.antispider_paused)
         worker.watcher.refresh_tasks.assert_called_once()
+        self.assertAlmostEqual(sum(c.args[0] for c in sleeper.call_args_list), 1.5)
         self.assertIs(account.client, client)
 
     def test_captcha_closed_during_fetch_discards_late_result(self):

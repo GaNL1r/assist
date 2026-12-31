@@ -242,8 +242,9 @@ class Watcher:
                                    stop_check=stop_check)
         if not (stop_check and stop_check()):
             self._scan_exams(manual=True)
-            self.refresh_progress(stop_check, courses, force=True, issues=problems)
-            if not self.store.task_issues(include_pause=False) and not (stop_check and stop_check()):
+            # 章节进度交给正常巡检或考试页单独刷新，不影响这次待办重试。
+            issues = self.store.task_issues(include_pause=False, include_progress=False)
+            if not issues and not (stop_check and stop_check()):
                 self.store.set_antispider_paused(False)
 
     # ---------- 单课扫描 ----------
