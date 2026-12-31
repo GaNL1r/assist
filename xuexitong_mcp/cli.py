@@ -993,6 +993,8 @@ def _try_download(cli, c: dict, data_id: int, save: str, name: str,
     except RuntimeError as e:
         if "9010" not in str(e):
             raise
+    from .client import valid_captcha_code
+
     # 反爬拦截：验证码必须人工识读（程序不自动 OCR，那是反爬要防的滥用）
     cap = str(Path.home() / ".xxt_captcha.png")
     if code:
@@ -1006,17 +1008,17 @@ def _try_download(cli, c: dict, data_id: int, save: str, name: str,
                 print(_c(f"触发学习通反爬拦截，验证码已存 {cap}（打开看图）",
                          "yellow"))
                 for _ in range(3):
-                    code = input("输入图中 4 位验证码（回车放弃）: ").strip()
+                    code = input("输入图中 4–6 位验证码（回车放弃）: ").strip()
                     if not code:
                         break
-                    if len(code) == 4:
+                    if valid_captcha_code(code):
                         break
         except EOFError:
             code = ""
-        if len(code) != 4:
+        if not valid_captcha_code(code):
             raise RuntimeError(
                 f"9010 反爬拦截未解除。验证码图片已存：{cap}\n"
-                f"打开图片识读后重跑，加 --code 四位码 参数提交")
+                f"打开图片识读后重跑，加 --code 验证码 参数提交")
     if not cli.submit_antispider_captcha(code):
         cli.fetch_antispider_captcha(cap)   # 换一张新图供下次尝试
         raise RuntimeError(

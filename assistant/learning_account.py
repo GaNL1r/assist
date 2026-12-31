@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import requests
 
-from xuexitong_mcp.client import AntispiderError, AuthResult, ChaoxingClient
+from xuexitong_mcp.client import AntispiderError, AuthResult, ChaoxingClient, valid_captcha_code
 from xuexitong_mcp.storage import _atomic_write, read_private, write_private
 
 LOGIN_GUIDE = "请到「详情 → 设置 → 学习通账号」登录。"
@@ -227,8 +227,9 @@ class LearningAccount:
         return ""
 
     def verify_captcha(self, code: str) -> bool:
-        """只提交用户输入的四位验证码，成功或失败都清除旧图。"""
-        if not self._captcha_dir or not self.store.antispider_paused or not re.fullmatch(r"[0-9]{4}", code):
+        """只提交用户输入的验证码，成功或失败都清除旧图。"""
+        code = code.strip()
+        if not self._captcha_dir or not self.store.antispider_paused or not valid_captcha_code(code):
             return False
         try:
             if self.client.submit_antispider_captcha(code):

@@ -475,9 +475,9 @@ class DesktopWindowTests(unittest.TestCase):
         app._refresh_ddl()
 
     def test_9010_settings_form_and_timer(self):
-        from PySide6.QtGui import QImage
+        from PySide6.QtGui import QImage, QKeyEvent
         from PySide6.QtTest import QTest
-        from PySide6.QtCore import QUrl
+        from PySide6.QtCore import QEvent, QUrl, Qt
         import time
         app = self.app
         bridge = app.learning_account
@@ -513,10 +513,16 @@ class DesktopWindowTests(unittest.TestCase):
                     wait_worker()
                     self.assertTrue(self.item("learning-captcha-image", window).isVisible())
                     code = self.item("learning-captcha-code", window)
-                    code.setProperty("text", "1234")
+                    QTest.qWait(40)
+                    self.assertTrue(code.hasActiveFocus())
+                    for char in "aB3k":
+                        modifiers = Qt.ShiftModifier if char.isupper() else Qt.NoModifier
+                        event = QKeyEvent(QEvent.KeyPress, ord(char.upper()), modifiers, char)
+                        app.qapp.sendEvent(window, event)
+                    self.assertEqual(code.property("text"), "aB3k")
                     self.click("learning-captcha-submit", window)
                     wait_worker()
-                    verify.assert_called_once_with("1234")
+                    verify.assert_called_once_with("aB3k")
                     self.assertFalse(code.property("text"))
                     self.assertFalse(bridge.state["captcha"])
                     self.assertTrue(bridge.state["paused"])

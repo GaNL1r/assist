@@ -2,6 +2,8 @@
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
+from xuexitong_mcp.client import valid_captcha_code
+
 
 class LearningAccountBridge(QObject):
     changed = Signal()
@@ -79,8 +81,8 @@ class LearningAccountBridge(QObject):
 
     @Slot(str)
     def verify(self, code):
-        if (self._state["captcha"] and not self._state["busy"]
-                and len(code) == 4 and code.isascii() and code.isdigit()):
+        code = code.strip()
+        if self._state["captcha"] and not self._state["busy"] and valid_captcha_code(code):
             self._update(busy=True, captcha="", error=False, message="正在验证…")
             self.verify_requested.emit(code)
 

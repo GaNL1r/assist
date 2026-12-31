@@ -171,6 +171,11 @@ def is_antispider_location(location: str) -> bool:
     return "antispider" in str(location or "")
 
 
+def valid_captcha_code(code: str) -> bool:
+    """只接受本人输入的 4–6 位 ASCII 字母或数字，保留大小写。"""
+    return re.fullmatch(r"[A-Za-z0-9]{4,6}", code.strip()) is not None
+
+
 def _is_antispider_text(body: str) -> bool:
     """响应体是否为 9010 反爬提示页（CDN 202 时靠它区分限流与拦截）。"""
     t = strip_tags(str(body or ""))
@@ -859,7 +864,9 @@ class ChaoxingClient:
         return True
 
     def submit_antispider_captcha(self, code: str) -> bool:
-        """提交人工输入的 4 位验证码。返回 True=校验通过（拦截解除）。"""
+        """提交人工输入的验证码。返回 True=校验通过（拦截解除）。"""
+        if not valid_captcha_code(code):
+            return False
         try:
             r = self.session.post(
                 "https://mooc1.chaoxing.com/html/processVerify.ac",
@@ -882,7 +889,8 @@ class ChaoxingClient:
                 result = json.loads(body)
             except ValueError:
                 return False
-            if not any(result.get(key) is True for key in ("status", "success", "result")):
+            values = (result.get(key) for key in ("status", "success", "result"))
+            if not any(value is True or (type(value) is int and value == 1) for value in values):
                 return False
         elif body.lower() not in ("true", "1", "success", "ok", "验证成功", "验证通过"):
             # 不把普通 HTML、错误页或未知的 200 当成解除风控。

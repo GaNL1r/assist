@@ -406,6 +406,25 @@ class TaskTests(TemporaryHome):
                                                      headers={}, text="暂无课程"))
         self.assertTrue(client.probe_session())
 
+    def test_9010_captcha_input_and_json_result(self):
+        client = ChaoxingClient()
+        client.session.post = Mock()
+        for code in ("abc", "1234567", "ab-3", "a b3", "中文12", "１２３４"):
+            self.assertFalse(client.submit_antispider_captcha(code))
+        client.session.post.assert_not_called()
+        for code, body, expected in (("aB3k", '{"result": 1}', True),
+                                     ("1234", '{"status": true}', True),
+                                     ("aB3k5Z", '{"success": 1}', True),
+                                     ("aB3k5", '{"result": 1.0}', False),
+                                     ("1234", '{"result": "1"}', False),
+                                     ("1234", '{"result": 2}', False),
+                                     ("1234", '{"result": 0}', False),
+                                     ("1234", '{"status": false}', False)):
+            with self.subTest(body=body):
+                client.session.post.return_value = Mock(status_code=200, text=body, url=URL_STUMIDDLE, headers={})
+                self.assertIs(client.submit_antispider_captcha(code), expected)
+                self.assertEqual(client.session.post.call_args.kwargs["data"]["ucode"], code)
+
     def test_9010_precedes_login_and_query_parsing(self):
         client = ChaoxingClient()
         client.login = Mock()

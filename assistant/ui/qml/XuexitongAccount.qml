@@ -35,7 +35,7 @@ Rectangle {
         }
     }
     function verifyCode() {
-        if (info.busy || !code.acceptableInput || code.text.length !== 4) return
+        if (info.busy || captcha.status !== Image.Ready || !code.acceptableInput) return
         const entered = code.text
         code.clear()
         LearningAccount.verify(entered)
@@ -217,7 +217,7 @@ Rectangle {
             Caption {
                 objectName: "learning-9010"
                 width: parent.width; wrapMode: Text.Wrap
-                text: "学习通需要 9010 验证，已暂停自动巡检。请看图输入 4 位验证码，或在网页验证后刷新待办。"
+                text: "学习通需要 9010 验证，已暂停自动巡检。请看图输入 4–6 位字母或数字，或在网页验证后刷新待办。"
                 color: Ui.Theme.danger
             }
             Flow {
@@ -253,14 +253,19 @@ Rectangle {
                     width: 116; height: 36
                     source: card.info.captcha || ""
                     cache: false; fillMode: Image.PreserveAspectFit
-                    onStatusChanged: if (status === Image.Error) code.clear()
+                    onStatusChanged: {
+                        if (status === Image.Error) code.clear()
+                        else if (status === Image.Ready) Qt.callLater(() => {
+                            if (code.visible && captcha.status === Image.Ready) code.forceActiveFocus()
+                        })
+                    }
                 }
                 Field {
                     id: code; objectName: "learning-captcha-code"
-                    width: 100; maximumLength: 4
-                    placeholderText: "4 位验证码"
-                    validator: RegularExpressionValidator { regularExpression: /[0-9]{4}/ }
-                    inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhNoPredictiveText
+                    width: 100; maximumLength: 6
+                    placeholderText: "4–6 位验证码"
+                    validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9]{4,6}/ }
+                    inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
                     onAccepted: card.verifyCode()
                 }
                 Action {
