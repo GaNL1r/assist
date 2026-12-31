@@ -18,7 +18,7 @@ from assistant.watcher import Watcher
 from xuexitong_mcp import cli, storage
 from xuexitong_mcp.activities import read_activities
 from xuexitong_mcp.client import (
-    URL_BASE, URL_COURSELIST, AuthResult, ChaoxingClient, parse_school_fid,
+    URL_BASE, URL_COURSELIST, URL_STUMIDDLE, AuthResult, ChaoxingClient, HomeworkUnavailable, parse_school_fid,
 )
 from xuexitong_mcp.tasks import (
     fetch_board,
@@ -405,6 +405,41 @@ class TaskTests(TemporaryHome):
                                                      headers={}, text="暂无课程"))
         self.assertTrue(client.probe_session())
 
+    def test_domain_login_redirect_forces_login_even_if_other_domain_is_valid(self):
+        for method in ("get", "post"):
+            with self.subTest(method=method):
+                client = ChaoxingClient()
+                redirect = Mock(url=URL_STUMIDDLE, headers={"Location": "https://passport2.chaoxing.com/login"}, text="")
+                success = Mock(url=URL_STUMIDDLE, headers={}, text="课程页面")
+                transport = Mock(side_effect=[redirect, success])
+                setattr(client.session, method, transport)
+                with patch.object(client, "probe_session", return_value=True) as probe, \
+                        patch.object(client, "login", return_value=AuthResult(True, "示例")) as login:
+                    self.assertIs(getattr(client, method)(URL_STUMIDDLE), success)
+                probe.assert_not_called()
+                login.assert_called_once_with()
+                self.assertEqual(transport.call_count, 2)
+                self.assertEqual(transport.call_args_list[0], transport.call_args_list[1])
+
+    def test_relogin_failure_or_second_redirect_never_returns_login_page(self):
+        for method in ("get", "post"):
+            for login_ok in (False, True):
+                with self.subTest(method=method, login_ok=login_ok):
+                    client = ChaoxingClient()
+                    client._login_checked_at = 123
+                    redirect = Mock(url=URL_STUMIDDLE, headers={}, text="用户登录 · fictional-sensitive-body")
+                    transport = Mock(return_value=redirect)
+                    setattr(client.session, method, transport)
+                    with patch.object(client, "probe_session", return_value=True) as probe, \
+                            patch.object(client, "login", return_value=AuthResult(login_ok, "fictional-sensitive-result")) as login:
+                        with self.assertRaisesRegex(RuntimeError, "登录态失效且重新登录失败") as error:
+                            getattr(client, method)(URL_STUMIDDLE)
+                    self.assertNotIn("fictional-sensitive", str(error.exception))
+                    probe.assert_not_called()
+                    login.assert_called_once_with()
+                    self.assertEqual(transport.call_count, 2 if login_ok else 1)
+                    self.assertEqual(client._login_checked_at, 0)
+
     def test_login_redirect_matches_school_passport_location_and_landing(self):
         client = ChaoxingClient()
         target = "https://passport2.shu.edu.cn/login?demo=1"
@@ -502,6 +537,65 @@ class TaskTests(TemporaryHome):
         self.assertEqual(result["counts"]["考试"], 1)
         self.assertEqual(result["issues"], [issue("课程列表")])
         self.assertNotIn("do-not-include", str(result))
+
+    def test_non_course_page_does_not_close_homework_module(self):
+        store = Store(self.path)
+        client = FakeClient()
+        client.fetch_homework = ChaoxingClient.fetch_homework.__get__(client)
+        watcher = Watcher(client, store)
+        cid = watcher._cid(A)
+        client.fetch_course_page = Mock(return_value="<html>请登录</html>")
+        with self.assertRaises(RuntimeError) as error:
+            watcher._scan_course(A, {})
+        self.assertNotIsInstance(error.exception, HomeworkUnavailable)
+        self.assertNotIn("作业签名", str(error.exception))
+        self.assertTrue(store.course_state(cid)["homework_open"])
+        client.fetch_course_page.return_value = '<input id="enc" value="demo">'
+        with self.assertRaises(HomeworkUnavailable):
+            client.fetch_homework(A)
+        watcher._scan_course(A, {})
+        self.assertFalse(store.course_state(cid)["homework_open"])
+        client.fetch_course_page.return_value = '<input id="openc" value="demo"><input id="workEnc" value="demo">'
+        client.get = Mock(return_value=Mock(text="暂无作业"))
+        watcher._scan_course(A, {})
+        self.assertTrue(store.course_state(cid)["homework_open"])
+
+    def test_closed_courses_retry_and_recover_in_manual_and_regular_scans(self):
+        for full in (None, False, True):
+            with self.subTest(full=full):
+                store = Store(self.path)
+                client = FakeClient()
+                watcher = Watcher(client, store)
+                for c in (A, B):
+                    cid = watcher._cid(c)
+                    store.course_state(cid, c["name"])
+                    store.set_homework_open(cid, False)
+                # 手动刷新和巡检都复用本轮一次列表请求（包括旧关闭标记）。
+                with patch("assistant.watcher.time.sleep"):
+                    if full is None:
+                        watcher.refresh_tasks()
+                    else:
+                        watcher.scan_once(full=full)
+                self.assertEqual(client.calls, [("1", True), ("2", True)])
+                self.assertTrue(task_view(store, NOW)["complete"])
+                store.save()
+                restored = Store(self.path)
+                for c in (A, B):
+                    self.assertTrue(restored.course_state(watcher._cid(c))["homework_open"])
+
+    def test_recovered_course_resumes_homework_diff(self):
+        store = Store(self.path)
+        client = FakeClient()
+        watcher = Watcher(client, store)
+        cid = watcher._cid(A)
+        store.course_state(cid, A["name"])
+        store.diff_homework(cid, ["题二"])
+        store.clear_fresh(cid)
+        store.set_homework_open(cid, False)
+        events = watcher._scan_course(A, {})
+        self.assertTrue(store.course_state(cid)["homework_open"])
+        self.assertEqual([event["title"] for event in events if event["kind"] == "homework"], ["题一"])
+        self.assertEqual(client.calls, [("1", True)])
 
     def test_scan_once_reuses_failed_and_successful_lists(self):
         store = Store(self.path)

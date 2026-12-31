@@ -46,12 +46,16 @@ class DesktopClient(ChaoxingClient):
             return AuthResult(False, "登录没成功，请检查手机号和密码，或到学习通确认是否需要验证。")
         return AuthResult(True, "已登录")
 
-    def ensure_login(self, force=False):
+    def _invalidate_login(self):
+        super()._invalidate_login()
+        self.authenticated = False
+
+    def ensure_login(self, force=False, *, relogin=False):
         self.checked = True
         if not self.session.cookies and not all(self.credentials):
-            self.authenticated = False
+            self._invalidate_login()
             return AuthResult(False, LOGIN_GUIDE)
-        self.authenticated = super().ensure_login(force).ok
+        self.authenticated = super().ensure_login(force, relogin=relogin).ok
         if not self.authenticated:
             self._login_checked_at = 0.0
         return AuthResult(self.authenticated, "已登录" if self.authenticated else LOGIN_GUIDE)

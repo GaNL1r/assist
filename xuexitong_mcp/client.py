@@ -407,6 +407,10 @@ class AuthResult:
     msg: str
 
 
+class HomeworkUnavailable(RuntimeError):
+    """正常课程页没有生成作业入口签名。"""
+
+
 class ChaoxingClient:
     """学习通 Web 端接口客户端（只读）。
 
@@ -533,15 +537,23 @@ class ChaoxingClient:
         self._login_checked_at = time.time()
         return True
 
-    def ensure_login(self, force: bool = False) -> AuthResult:
-        """cookie 有效则直接用；否则用已配置凭据登录。force=True 跳过探测缓存。"""
-        if not force and time.time() - self._login_checked_at < LOGIN_STATE_TTL:
-            return AuthResult(True, "cookie 有效")
-        try:
-            if self.probe_session():
+    def _invalidate_login(self) -> None:
+        self._login_checked_at = 0.0
+        self._base_html = None
+
+    def ensure_login(self, force: bool = False, *, relogin: bool = False) -> AuthResult:
+        """force 跳过探测缓存；实际请求遇到登录页时 relogin 直接重登。"""
+        if relogin:
+            # 其他域名的会话探测成功，不能证明当前请求的会话仍有效。
+            self._invalidate_login()
+        else:
+            if not force and time.time() - self._login_checked_at < LOGIN_STATE_TTL:
                 return AuthResult(True, "cookie 有效")
-        except Exception:
-            pass
+            try:
+                if self.probe_session():
+                    return AuthResult(True, "cookie 有效")
+            except Exception:
+                pass
         try:
             res = self.login()
         except Exception as e:  # 断网/证书错误/超时：别把异常抛给 MCP 工具层
@@ -569,25 +581,25 @@ class ChaoxingClient:
         return any(marker in resp.url or marker in location
                    or marker in resp.text for marker in LOGIN_MARKERS)
 
-    def get(self, url: str, **kw) -> requests.Response:
+    def _request_with_relogin(self, request, url: str, **kw) -> requests.Response:
+        """目标请求失效时只重登、重试一次，登录页不得交给解析层。"""
         kw.setdefault("timeout", self.timeout)
-        r = self.session.get(url, **kw)
-        if self._is_login_redirect(r):
-            res = self.ensure_login(force=True)
-            if not res.ok:  # 重登失败就报错，别把登录页 HTML 当数据返回
-                raise RuntimeError("登录态失效且重新登录失败：" + res.msg)
-            r = self.session.get(url, **kw)
-        return r
+        response = request(url, **kw)
+        if self._is_login_redirect(response):
+            result = self.ensure_login(relogin=True)
+            if not result.ok:
+                raise RuntimeError("登录态失效且重新登录失败：请重新登录学习通。")
+            response = request(url, **kw)
+            if self._is_login_redirect(response):
+                self._invalidate_login()
+                raise RuntimeError("登录态失效且重新登录失败：重试后仍需登录，请重新登录学习通。")
+        return response
+
+    def get(self, url: str, **kw) -> requests.Response:
+        return self._request_with_relogin(self.session.get, url, **kw)
 
     def post(self, url: str, **kw) -> requests.Response:
-        kw.setdefault("timeout", self.timeout)
-        r = self.session.post(url, **kw)
-        if self._is_login_redirect(r):
-            res = self.ensure_login(force=True)
-            if not res.ok:
-                raise RuntimeError("登录态失效且重新登录失败：" + res.msg)
-            r = self.session.post(url, **kw)
-        return r
+        return self._request_with_relogin(self.session.post, url, **kw)
 
     # ---------------- 数据接口（返回结构化数据） ----------------
 
@@ -881,7 +893,9 @@ class ChaoxingClient:
         openc = hidden_value(page, "openc")
         page_enc = hidden_value(page, "enc")
         if not work_enc:
-            raise RuntimeError(
+            if not (page_enc or openc):
+                raise RuntimeError("没能识别课程页面，请刷新重试")
+            raise HomeworkUnavailable(
                 "课程页未生成作业签名（workEnc），可能未开放作业功能；"
                 "同名多班时可加 --clazzid 指定另一班（CLI），"
                 "或换更完整的课名重试")
@@ -954,6 +968,7 @@ class ChaoxingClient:
         返回按"未来（近→远）→ 已过期（最久→最近）→ 截止未知"排序的行；
         horizon_days 只收未来 N 天内截止的（已过期与截止未知始终保留）。
         only_courses：课名集合（双向包含匹配）——CLI/巡检只看本学期课。
+        scanned：本轮作业列表的读写缓存，成功列表（含空列表）或失败 None。
         errors：传入 list 时，拉取失败的课名会 append 进去——调用方
         （CLI/巡检）据此区分"真没作业"和"拉取失败"，不汇报就是漏交风险。
         """
@@ -985,12 +1000,17 @@ class ChaoxingClient:
             if stop_check and stop_check():
                 raise InterruptedError
             try:
-                if scanned is not None and course_key(co) in scanned:
-                    hw = scanned[course_key(co)]
+                key = course_key(co)
+                if scanned is not None and key in scanned:
+                    hw = scanned[key]
                 else:
+                    if scanned is not None:
+                        scanned[key] = None
                     hw = self.fetch_homework(co, refresh=True) if refresh else self.fetch_homework(co)
                 if not hw or not isinstance(hw["items"], list):
                     raise ValueError
+                if scanned is not None:
+                    scanned[key] = hw
                 if hw.get("partial"):
                     report("作业", co, "部分条目无法识别")
             except Exception:

@@ -16,6 +16,7 @@ from .classify import (classify_exam, classify_homework, classify_hw_status,
                        classify_material, classify_notice,
                        material_is_homeworkish, probe_dir)
 from xuexitong_mcp.activities import read_activities
+from xuexitong_mcp.client import HomeworkUnavailable
 from xuexitong_mcp.tasks import (course_key, issue, read_courses, read_exams,
                                  read_progress, selected_courses)
 from .snapshot import active_course_names
@@ -53,9 +54,6 @@ def _parse_send_time(raw) -> float:
     except Exception:
         pass
     return 0.0
-
-
-HOMEWORK_CLOSED_MARK = "作业签名"   # fetch_homework 对未开放课程的报错特征
 
 
 class Event(dict):
@@ -118,11 +116,7 @@ class Watcher:
                 # 污染动态页和未读角标（"模拟电子技术基础"实锤）。
                 self._record_events = course_key(c) in active_keys
                 events += self._scan_course(c, scanned)
-            except Exception as e:
-                msg = str(e)
-                if HOMEWORK_CLOSED_MARK in msg:
-                    self.store.set_homework_open(self._cid(c), False)
-                    continue
+            except Exception:
                 log.warning("课程 %s 扫描失败，保留已读数据", c.get("name"))
             finally:
                 self._record_events = True
@@ -176,6 +170,8 @@ class Watcher:
                               scanned=None) -> None:
         """常规巡检复用本轮作业列表，手动刷新时跳过短缓存。"""
         self.fresh_deadlines = []
+        if scanned is None:
+            scanned = {}
         try:
             self.fresh_deadlines = self.client.fetch_deadline_overview(
                 horizon_days=None, courses=courses, issues=issues, refresh=refresh,
@@ -184,6 +180,13 @@ class Watcher:
             return
         except Exception:
             issues.append(issue("同步"))
+        # 作业列表成功（含明确空列表）即可自愈；详情失败不代表作业模块关闭。
+        for c in courses:
+            cid = self._cid(c)
+            hw = scanned.get(cid)
+            if isinstance(hw, dict) and isinstance(hw.get("items"), list):
+                self.store.course_state(cid, c.get("name", ""))
+                self.store.set_homework_open(cid, True)
         self.store.set_deadlines(self.fresh_deadlines, issues)
         try:
             rows, errors = read_activities(self.client, courses, stop_check)
@@ -221,34 +224,35 @@ class Watcher:
 
         # 1) 作业列表 diff（新增 + 状态变化→出分/打回）
         hw_state = self.store.course_state(cid, cname)
-        if hw_state.get("homework_open", True):
-            try:
-                scanned[cid] = None  # 失败也记录，避免本轮截止看板重复请求
-                hw = scanned[cid] = self.client.fetch_homework(c)
-                items = hw.get("items", [])
-                titles = [it.get("title", "") for it in items]
-                for t in self.store.diff_homework(cid, titles):
-                    if not t:
-                        continue
-                    verdict = classify_homework(t, "")
-                    events.append(self._evt("homework", cname, t, verdict))
-                for title, old, new in self.store.diff_hw_status(
-                        cid, {it.get("title", ""): it.get("status", "")
-                              for it in items}):
-                    verdict = classify_hw_status(old, new)
-                    if not verdict:
-                        continue
-                    detail = f"{old} → {new}"
-                    if verdict["tag"] == "出分":
-                        detail = self._score_detail(c, hw, title) or detail
-                    events.append(self._evt("hwscore", cname, title, verdict,
-                                            detail=detail))
-            except Exception as e:
-                if HOMEWORK_CLOSED_MARK in str(e):
-                    self.store.set_homework_open(cid, False)
-                    hw_state["homework_open"] = False
-                else:
-                    raise
+        # 旧关闭标记仅作提示。截止看板本来就会逐课读作业，把重试提前到
+        # 巡检阶段可恢复新增/出分检测，并继续共享本轮唯一一次列表请求。
+        try:
+            scanned[cid] = None
+            hw = self.client.fetch_homework(c, refresh=not hw_state.get("homework_open", True))
+            if not isinstance(hw.get("items"), list):
+                raise ValueError("未能识别作业列表")
+            scanned[cid] = hw
+            self.store.set_homework_open(cid, True)
+        except HomeworkUnavailable:
+            self.store.set_homework_open(cid, False)
+        else:
+            items = hw["items"]
+            titles = [it.get("title", "") for it in items]
+            for t in self.store.diff_homework(cid, titles):
+                if not t:
+                    continue
+                verdict = classify_homework(t, "")
+                events.append(self._evt("homework", cname, t, verdict))
+            for title, old, new in self.store.diff_hw_status(
+                    cid, {it.get("title", ""): it.get("status", "") for it in items}):
+                verdict = classify_hw_status(old, new)
+                if not verdict:
+                    continue
+                detail = f"{old} → {new}"
+                if verdict["tag"] == "出分":
+                    detail = self._score_detail(c, hw, title) or detail
+                events.append(self._evt("hwscore", cname, title, verdict,
+                                        detail=detail))
 
         # 2) 资料区 diff（depth 2 递归，空关键词=全量）
         mats: list[dict] = []

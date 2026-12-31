@@ -112,7 +112,7 @@ class Store:
             return copy.deepcopy(cs)
 
     def set_homework_open(self, cid: str, flag: bool) -> None:
-        """课程作业模块开关（该课无 workEnc 时记下来跳过）。"""
+        """记录最近确认的作业模块状态，后续成功读取时可恢复。"""
         with self._lock:
             cs = self._data["courses"].get(str(cid))
             if cs is not None:

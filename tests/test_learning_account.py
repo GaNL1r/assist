@@ -10,10 +10,10 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from assistant.learning_account import LOGIN_GUIDE, LearningAccount, mask_phone
+from assistant.learning_account import LOGIN_GUIDE, DesktopClient, LearningAccount, mask_phone
 from assistant.store import Store
 from xuexitong_mcp import storage
-from xuexitong_mcp.client import URL_BASE, URL_COURSELIST, URL_LOGIN, aes_decrypt
+from xuexitong_mcp.client import AuthResult, URL_BASE, URL_COURSELIST, URL_LOGIN, URL_STUMIDDLE, aes_decrypt
 
 PHONE = "13800001234"
 PASSWORD = "dummy-password"
@@ -201,6 +201,37 @@ class LearningAccountTests(unittest.TestCase):
         self.assertFalse(self.store.get_notices())
         self.assertEqual(self.store.custom_todos()[0]["title"], "虚构的个人待办")
         self.assertEqual(self.store.get_display_exams()[0]["name"], "虚构教务考试")
+
+    def test_domain_relogin_updates_desktop_state(self):
+        client = DesktopClient(self.root, credentials=(PHONE, PASSWORD))
+        client.authenticated = True
+        redirected = Mock(url=URL_STUMIDDLE, headers={}, text="用户登录")
+        success = Mock(url=URL_STUMIDDLE, headers={}, text="课程页面")
+        with patch.object(client, "probe_session", return_value=True) as probe, \
+                patch.object(client, "login", return_value=AuthResult(True, "已登录")) as login:
+            client.session.get = Mock(side_effect=[redirected, success])
+            self.assertIs(client.get(URL_STUMIDDLE), success)
+            self.assertTrue(client.authenticated)
+            client.session.get = Mock(return_value=redirected)
+            with self.assertRaisesRegex(RuntimeError, "重试后仍需登录"):
+                client.get(URL_STUMIDDLE)
+            self.assertFalse(client.authenticated)
+            self.assertEqual(client._login_checked_at, 0)
+            self.assertEqual(login.call_count, 2)
+            probe.assert_not_called()
+
+    def test_domain_relogin_without_password_does_not_send_login_request(self):
+        client = DesktopClient(self.root)
+        client.session.cookies.set("demo", COOKIE)
+        client.authenticated = True
+        client.session.get = Mock(return_value=Mock(url=URL_STUMIDDLE, headers={}, text="用户登录"))
+        with patch.object(client.session, "post") as post, \
+                patch.object(client, "probe_session", return_value=True) as probe:
+            with self.assertRaisesRegex(RuntimeError, "请重新登录学习通"):
+                client.get(URL_STUMIDDLE)
+        post.assert_not_called()
+        probe.assert_not_called()
+        self.assertFalse(client.authenticated)
 
     def test_expired_session_without_password_shows_gui_guide(self):
         self.fake_login()
