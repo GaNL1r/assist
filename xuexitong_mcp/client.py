@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import requests
@@ -185,16 +186,6 @@ def _is_antispider_text(body: str) -> bool:
 def _is_verification_url(response: requests.Response) -> bool:
     return any("antispiderShowVerify.ac" in str(url)
                for url in (response.url, response.headers.get("Location", "")))
-
-
-def _stop_verification_redirect(response, **kwargs):
-    """在 requests 自动跟随重定向之前就停止，不额外请求验证页。"""
-    # 本人主动取图时先直达验证页；业务请求的跳转仍在跟随前拦截。
-    if response.url == URL_ANTISPIDER and not response.headers.get("Location"):
-        return
-    if _is_verification_url(response):
-        response.close()
-        raise AntispiderError()
 
 
 def _check_antispider(response: requests.Response) -> None:
@@ -469,6 +460,7 @@ class ChaoxingClient:
         self._hw_cache: dict[tuple, tuple[float, dict]] = {}  # (courseid, clazzid) → (时刻, 数据)
         self._sched_full_cache: dict | None = None
         self._sched_full_cache_at = 0.0
+        self._opening_verification = ContextVar("opening_verification", default=False)
         self.session = self._build_session(load_saved_session)
 
     # ---------------- 会话与登录 ----------------
@@ -477,7 +469,7 @@ class ChaoxingClient:
         """带 UA、重试策略与本地 cookie 的会话。"""
         s = requests.Session()
         s.headers.update({"User-Agent": UA})
-        s.hooks["response"].append(_stop_verification_redirect)
+        s.hooks["response"].append(self._stop_verification_redirect)
         retry = Retry(total=2, backoff_factor=0.5,
                       status_forcelist=(429, 502, 503, 504),
                       allowed_methods=frozenset(["GET", "POST"]))
@@ -491,6 +483,25 @@ class ChaoxingClient:
             read_private(self.config_file)
             s.cookies.update(read_private(self.cookie_file))
         return s
+
+    def _stop_verification_redirect(self, response, **kwargs):
+        """只放行本人主动取图时的验证页请求，业务跳转仍在跟随前熔断。"""
+        if self._opening_verification.get() and response.url == URL_ANTISPIDER:
+            return
+        if _is_verification_url(response):
+            response.close()
+            raise AntispiderError()
+
+    def _verification_redirect_ok(self, response: requests.Response) -> bool:
+        """只检查跳转目标，不跟随。缺失目标、回到验证页或登录页均不算成功。"""
+        location = response.headers.get("Location", "").strip()
+        if not location or self._is_login_redirect(response):
+            return False
+        try:
+            target = urljoin(response.url, location)
+        except ValueError:
+            return False
+        return "antispiderShowVerify.ac" not in target
 
     def _load_credentials(self) -> tuple[str | None, str | None]:
         """凭据来源：显式参数 > 环境变量 > config.json。"""
@@ -858,8 +869,15 @@ class ChaoxingClient:
         import random
         # 重启后扁平化的 Cookie 可能缺少 mooc1 本域会话，先在同一 Session 初始化。
         try:
-            page = self.session.get(URL_ANTISPIDER, timeout=self.timeout, allow_redirects=False)
-            if page.status_code not in (200, 202) or self._is_login_redirect(page):
+            token = self._opening_verification.set(True)
+            try:
+                page = self.session.get(URL_ANTISPIDER, timeout=self.timeout, allow_redirects=False)
+            finally:
+                self._opening_verification.reset(token)
+            if page.status_code == 302:
+                if not self._verification_redirect_ok(page):
+                    return False
+            elif page.status_code not in (200, 202) or self._is_login_redirect(page):
                 return False
             t = random.randint(0, 2147483647)
             r = self.session.get(f"https://mooc1.chaoxing.com/processVerifyPng.ac?t={t}",
@@ -890,6 +908,11 @@ class ChaoxingClient:
                 timeout=self.timeout, allow_redirects=False)
         except AntispiderError:
             return False
+        if r.status_code in (301, 302, 303):
+            if not self._verification_redirect_ok(r):
+                return False
+            self._save_cookies()
+            return True
         # 失败、登录跳转或异常响应均不算验证成功。
         if r.status_code != 200 or not r.text.strip() or self._is_login_redirect(r):
             return False

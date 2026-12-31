@@ -408,6 +408,72 @@ class TaskTests(TemporaryHome):
                                                      headers={}, text="暂无课程"))
         self.assertTrue(client.probe_session())
 
+    def test_9010_real_session_hook_scopes_page_and_rejects_business_redirect(self):
+        client = ChaoxingClient(load_saved_session=False)
+        path = self.home / "captcha.png"
+        landing = URL_STUMIDDLE + "?demo=1"
+        for status, location, ok in ((200, "", True), (202, "", True), (302, landing, True),
+                                     (302, URL_ANTISPIDER, False), (302, "?retry=1", False),
+                                     (302, "https://passport2.shu.edu.cn/login", False), (302, "", False)):
+            with self.subTest(status=status, location=location):
+                def send(request, **kwargs):
+                    response = requests.Response()
+                    response.request, response.url = request, request.url
+                    response._content_consumed = True
+                    response._content = b""
+                    if request.url == URL_ANTISPIDER:
+                        response.status_code = status
+                        if location:
+                            response.headers["Location"] = location
+                    elif request.url == URL_STUMIDDLE:
+                        response.status_code = 302
+                        response.headers["Location"] = URL_ANTISPIDER
+                    else:
+                        self.assertIn("processVerifyPng.ac", request.url)
+                        response.status_code = 200
+                        response._content = b"GIF89aexample"
+                    return response
+
+                with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=send) as transport:
+                    self.assertIs(client.fetch_antispider_captcha(str(path)), ok)
+                    self.assertEqual(transport.call_count, 2 if ok else 1)
+                    self.assertEqual(path.exists(), ok)
+                    if ok:
+                        path.unlink()
+                    with self.assertRaises(AntispiderError):
+                        client.get(URL_STUMIDDLE)
+                    self.assertEqual(transport.call_count, 3 if ok else 2)
+                    with self.assertRaises(AntispiderError):
+                        client.session.get(URL_ANTISPIDER, allow_redirects=False)
+
+    def test_9010_real_session_submit_redirects_do_not_follow(self):
+        landing = URL_STUMIDDLE + "?demo=1"
+        for status, location, ok in ((301, landing, True), (302, landing, True), (303, "/visit/demo", True),
+                                     (302, URL_ANTISPIDER, False), (302, "/antispiderShowVerify.ac", False),
+                                     (302, "https://passport2.chaoxing.com/login", False),
+                                     (303, "https://passport2.shu.edu.cn/login", False),
+                                     (302, "", False), (307, landing, False)):
+            with self.subTest(status=status, location=location):
+                client = ChaoxingClient(load_saved_session=False)
+                client.session.cookies.set("demo", "example")
+
+                def send(request, **kwargs):
+                    self.assertEqual(request.method, "POST")
+                    response = requests.Response()
+                    response.request, response.url = request, request.url
+                    response.status_code = status
+                    response._content, response._content_consumed = b"", True
+                    if location:
+                        response.headers["Location"] = location
+                    return response
+
+                with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=send) as transport:
+                    self.assertIs(client.submit_antispider_captcha("aB3k"), ok)
+                    transport.assert_called_once()
+                if storage.WINDOWS:
+                    self.assertEqual(Path(client.cookie_file).exists(), ok)
+                    Path(client.cookie_file).unlink(missing_ok=True)
+
     def test_9010_cold_session_initializes_page_and_keeps_host_cookie(self):
         client = ChaoxingClient(load_saved_session=False)
         jar = client.session.cookies
